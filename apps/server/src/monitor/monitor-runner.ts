@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { AccountMemory, AccountProfile, AccountProfileView, Monitor, MonitorBatchStatus, MonitorTestResult, PostDecision, SocialAccount, SocialPost, Workflow } from '@fast-social/contracts';
+import { workflowPageLimit } from '@fast-social/contracts';
 import type { SocialAdapter } from '../adapters/social-adapter.ts';
 import { activeMemory, bioSource, INPUT_BUDGET, inputSize, MAX_BATCH_POSTS, SECTIONS, estimateTokens, type BatchInput, type BatchMatcher } from '../ai/batch-matcher.ts';
 import type { AccountRepository } from '../repositories/account-repository.ts';
@@ -15,7 +16,6 @@ interface RunnerDependencies {
   accounts: AccountRepository; telegram: TelegramNotifier;
 }
 export interface UserWorkflowBatch { posts: SocialPost[]; decisions: PostDecision[]; memory: AccountMemory; profile: AccountProfile; cursor: string | null; postScan: Workflow['postScan']; status: MonitorBatchStatus }
-export const MAX_WORKFLOW_TIMELINE_PAGES = 5;
 export class MonitorRunner {
   private readonly locks = new Map<string, Promise<unknown>>();
   private readonly dependencies: RunnerDependencies;
@@ -95,7 +95,7 @@ export class MonitorRunner {
   /** The workflow uses the same evidence, pagination, memory validation and per-user lock as the original listener. */
   async withWorkflowBatch<T>(workflow: Workflow, cookieId: string, preview: boolean,
     work: (batch: UserWorkflowBatch) => Promise<T>, commit: (cursor: string | null, postScan: Workflow['postScan']) => void = () => {}, report?: ReportAnalysisProgress,
-    scan?: (postIds: string[]) => void, hasSeen: (postId: string) => boolean = () => false): Promise<T> {
+    scan?: (postIds: string[]) => void): Promise<T> {
     const username = workflow.usernames[0];
     if (workflow.source !== 'user' || workflow.usernames.length !== 1 || !username) throw new Error('每条监听只能指定一个用户');
     return this.lock(username.toLowerCase(), async () => {
@@ -108,23 +108,22 @@ export class MonitorRunner {
         trace('timeline.window', '指定用户帖子读取完成', { username, count: window.length, posts: window });
         status.fetched = window.length;
         scan?.(window.map(post => post.id));
-        const candidates = window.filter(post => {
-          if (preview) return true;
-          const reason = hasSeen(post.id) ? '已经处理' : workflow.lastSeenPostId && !after(post.id, workflow.lastSeenPostId) ? '已到达上次 Post 边界' : '';
-          if (!reason) return true;
-          trace('workflow.post.filtered', '帖子不参与本轮 AI 判断', { postId: post.id, author: post.author, reason });
-          return false;
-        });
+        const candidates = window;
         const rules = [{ id: workflow.id, prompt: workflow.condition, lastSeenPostId: null }];
-        status.phase = 'analyze'; status.pending = candidates.length;
-        const result = candidates.length
+        const aiFilterEnabled = workflow.aiFilterEnabled !== false;
+        status.phase = aiFilterEnabled ? 'analyze' : 'fetch'; status.pending = candidates.length;
+        const result = !aiFilterEnabled
+          ? { memory: activeMemory(profile?.memory ?? {}), decisions: candidates.map((post): PostDecision => ({
+              postId: post.id, ruleId: workflow.id, status: 'match', reason: '未启用 AI 筛选，直接执行动作', evidenceIds: [],
+            })) }
+          : candidates.length
           ? await this.analyze(account, activeMemory(profile?.memory ?? {}), candidates, rules, true, false, this.support(profile), report)
           : { memory: activeMemory(profile?.memory ?? {}), decisions: [] };
         const { cursor, postScan } = fetched;
         const savedProfile: AccountProfile = { account, memory: result.memory, initialized: profile?.initialized ?? false,
           version: profile?.version ?? 0, updatedAt: profile?.updatedAt ?? '' };
         const batch: UserWorkflowBatch = { ...result, posts: candidates, profile: savedProfile, cursor, postScan,
-          status: { ...status, analyzed: result.decisions.length, matched: result.decisions.filter(d => d.status === 'match').length,
+          status: { ...status, analyzed: aiFilterEnabled ? result.decisions.length : 0, matched: result.decisions.filter(d => d.status === 'match').length,
             uncertain: result.decisions.filter(d => d.status === 'uncertain').length, pending: 0, phase: 'done', baselinePending: false } };
         const value = await work(batch);
         if (!preview) this.completeWorkflowBatch(workflow.id, batch, commit);
@@ -238,51 +237,37 @@ export class MonitorRunner {
     return { account, profile: this.dependencies.accounts.profile(account.id) };
   }
 
-  /** Read only Post pages; a completed scan advances its Post-only checkpoint. */
+  /** Read the latest Post pages every round; only within-round IDs and cursors are deduplicated. */
   private async fetchWorkflowWindow(account: SocialAccount, persist: boolean, cookieId: string, workflow: Workflow): Promise<{
     posts: SocialPost[]; cursor: string | null; postScan: Workflow['postScan'];
   }> {
     const { social, accounts } = this.dependencies;
     if (!social.fetchTimelinePage) throw new Error('平台适配器不支持时间线分页');
-    const boundary = persist ? workflow.lastSeenPostId ?? null : null;
-    const continuation = persist && workflow.postScan?.accountId === cookieId ? workflow.postScan : null;
-    let cursor: string | undefined = continuation?.cursor;
-    let newestPostId = continuation?.newestPostId ?? boundary;
-    const cursors = new Set(cursor ? [cursor] : []);
+    const maxPages = workflowPageLimit(workflow);
+    let cursor: string | undefined;
+    const cursors = new Set<string>();
     const posts = new Map<string, SocialPost>();
     let pages = 0;
-    let reason: 'boundary_reached' | 'no_next_page' | 'page_limit' = 'page_limit';
-    while (pages < MAX_WORKFLOW_TIMELINE_PAGES) {
+    let reason: 'no_next_page' | 'page_limit' = 'page_limit';
+    while (pages < maxPages) {
       pages++;
       trace('timeline.page.start', '读取用户 Post 分页', { username: account.username, surface: 'posts', page: pages,
-        maxPages: MAX_WORKFLOW_TIMELINE_PAGES, cursor, boundary, continuing: Boolean(continuation) });
+        maxPages, cursor });
       const page = await social.fetchTimelinePage(account, cursor, 'posts', cookieId);
       const pagePosts = page.posts.filter(post => post.type !== 'reply');
-      // The X parser supplies only chronological top-level originals as anchors.
-      // Adapter fixtures without metadata treat their original posts as anchors.
-      const anchors = page.boundaryPostIds ?? pagePosts.filter(post => post.type === 'post').map(post => post.id);
-      for (const id of anchors) if (after(id, newestPostId)) newestPostId = id;
-      const reached = Boolean(boundary && anchors.some(id => !after(id, boundary)));
       trace('timeline.page.done', '用户 Post 分页已获取', { username: account.username, surface: 'posts', page: pages,
-        count: pagePosts.length, excludedReplies: page.posts.length - pagePosts.length, nextCursor: page.nextCursor,
-        boundary, boundaryReached: reached, posts: pagePosts });
-      if (persist) accounts.savePosts(account.id, pagePosts);
-      // Inspect the whole page, even when its first item has crossed the boundary.
+        count: pagePosts.length, excludedReplies: page.posts.length - pagePosts.length, nextCursor: page.nextCursor, posts: pagePosts });
       for (const post of pagePosts) posts.set(post.id, post);
-      if (reached) { reason = 'boundary_reached'; cursor = undefined; break; }
-      if (!page.nextCursor) { reason = 'no_next_page'; cursor = undefined; break; }
+      if (!page.nextCursor) { reason = 'no_next_page'; break; }
       if (cursors.has(page.nextCursor)) throw new Error('X 分页游标重复，本轮未提交处理进度');
       cursors.add(page.nextCursor); cursor = page.nextCursor;
     }
-    // Initial history is bounded to five pages. Later catch-up windows must retain
-    // their old boundary and continuation so a capped scan never skips a gap.
-    const postScan = reason === 'page_limit' && boundary && cursor
-      ? { cursor, newestPostId, accountId: cookieId } : null;
-    const committed = postScan ? boundary : newestPostId;
-    const messages = { boundary_reached: '已到达上次 Post 边界，停止翻页', no_next_page: '用户 Post 已无下一页', page_limit: '已达到本轮 5 批 Post 抓取上限' };
-    trace('timeline.fetch.finished', messages[reason], { surface: 'posts', pages, maxPages: MAX_WORKFLOW_TIMELINE_PAGES,
-      count: posts.size, boundary, latestPostId: newestPostId, nextBoundary: committed, nextCursor: postScan?.cursor ?? null, reason });
-    return { posts: uniquePosts([...posts.values()]), cursor: committed, postScan };
+    const currentPosts = uniquePosts([...posts.values()]);
+    if (persist) accounts.savePosts(account.id, currentPosts);
+    const messages = { no_next_page: '用户 Post 已无下一页', page_limit: `已达到本轮 ${maxPages} 页 Post 抓取上限` };
+    trace('timeline.fetch.finished', messages[reason], { surface: 'posts', pages, maxPages,
+      count: currentPosts.length, reason });
+    return { posts: currentPosts, cursor: null, postScan: null };
   }
 
   private async fetchWindow(account: SocialAccount, boundary: string | null, minimum: number, persist: boolean, cookieId?: string): Promise<SocialPost[]> {

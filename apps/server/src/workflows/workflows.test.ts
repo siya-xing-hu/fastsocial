@@ -98,23 +98,25 @@ function fixture() {
 for (const failReply of [false, true]) test(`portrait reads start after workflow actions and keep working after ${failReply ? 'a reply failure' : 'success'}`, async () => {
   const f = fixture(), events: string[] = [], logs: TraceEntry[] = [];
   let now = 0, following = false;
-  const queue = new XRequestQueue({ now: () => now, wait: async ms => { now += ms; } });
-  const xCall = <T>(name: string, work: () => T) => queue.run(async () => { events.push(`${name}:${now}`); return work(); });
+  const waits: number[] = [];
+  const queue = new XRequestQueue({ now: () => now, wait: async ms => { waits.push(ms); now += ms; } });
+  const xCall = <T>(kind: 'read' | 'write', name: string, work: () => T) =>
+    queue.request(kind, async () => { events.push(`${name}:${now}`); return work(); });
   const followingService = new FollowingService(new FollowingRepository(f.db), f.settings, {
     identity: f.deps.x.identity,
-    profile: async () => xCall('profile', () => ({ account: { id: '2', username: 'author', name: 'Author', bio: '', fetchedAt: new Date().toISOString() }, following, followedBy: false })),
-    follow: async () => xCall('follow', () => { following = true; return { following: true, followedBy: false }; }),
+    profile: async () => xCall('read', 'profile', () => ({ account: { id: '2', username: 'author', name: 'Author', bio: '', fetchedAt: new Date().toISOString() }, following, followedBy: false })),
+    follow: async () => xCall('write', 'follow', () => { following = true; return { following: true, followedBy: false }; }),
     unfollow: async () => { throw new Error('unexpected unfollow'); },
   }, async () => { events.push(`portrait-ai:${now}`); return { summary: '主题：工具', summaryEvidence: [] }; });
   const service = new WorkflowService({ ...f.deps,
     logger: new ExecutionLogger(entry => { logs.push(entry); if (entry.event === 'workflow.finish') events.push(`finish:${now}`); }),
     deferPortraits: followingService.deferPortraits.bind(followingService),
-    x: { ...f.deps.x, home: async () => xCall('home', () => f.deps.x.home()),
+    x: { ...f.deps.x, home: async () => xCall('read', 'home', () => f.deps.x.home()),
       follow: followingService.follow.bind(followingService), followSkipReason: followingService.followSkipReason.bind(followingService),
-      reply: async () => xCall('reply', () => { if (failReply) throw new Error('simulated rejection'); return '200'; }),
+      reply: async () => xCall('write', 'reply', () => { if (failReply) throw new Error('simulated rejection'); return '200'; }),
     },
     evaluateBatch: async (condition, posts) => { events.push(`match-ai:${now}`); return f.deps.evaluateBatch(condition, posts); },
-    generateReply: async () => { events.push(`reply-ai:${now}`); return 'Reply'; },
+    generateReply: async () => { events.push(`reply-ai:${now}`); now += 6_000; return 'Reply'; },
   });
   const w = f.repo.save({ ...f.input, source: 'home', usernames: [], actions: [{ type: 'follow' }, { type: 'reply', mode: 'skill', elements: '' }] });
   try {
@@ -123,15 +125,16 @@ for (const failReply of [false, true]) test(`portrait reads start after workflow
       await new Promise(resolve => setImmediate(resolve));
     assert.equal(service.runs()[0]?.status, failReply ? 'failed' : 'done');
     assert.equal(followingService.list(w.accountId)[0]?.summaryStatus, 'done');
-    assert.deepEqual(events, ['home:0', 'match-ai:0', 'profile:10000', 'follow:20000', 'reply-ai:20000',
-      'reply:30000', 'finish:30000', 'profile:40000', 'portrait-ai:40000']);
+    assert.deepEqual(events, ['home:0', 'match-ai:0', 'profile:0', 'follow:0', 'reply-ai:0',
+      'reply:10000', 'finish:10000', 'profile:10000', 'portrait-ai:10000']);
+    assert.deepEqual(waits, [4_000], 'reply drafting consumes six seconds of the ten-second write interval');
     assert.ok(logs.some(entry => entry.event === 'portrait.deferred'));
     assert.ok(logs.findIndex(entry => entry.event === 'portrait.start') > logs.findIndex(entry => entry.event === 'workflow.finish'));
     assert.equal(logs.find(entry => entry.event === 'portrait.done')?.context.runId, service.runs()[0]?.id);
   } finally { await service.stop(); await followingService.stop(); queue.stop(); f.db.close(); }
 });
 
-test('home filtering excludes existing follows and opt-outs before AI; repeated authors receive one new-follow reply', async () => {
+test('home filtering protects opt-outs while existing follows and repeated authors continue later actions', async () => {
   const f = fixture(), sample = (await f.deps.x.home())[0]!;
   const entries = [
     { ...sample, following: true },
@@ -146,47 +149,51 @@ test('home filtering excludes existing follows and opt-outs before AI; repeated 
   const w = f.repo.save({ ...f.input, source: 'home', usernames: [] });
   try {
     await service.run(w.id);
-    assert.deepEqual(analyses, [['102', '103']]);
-    assert.deepEqual([service.runs()[0]?.scanned, service.runs()[0]?.aiMatched], [4, 2]);
-    assert.deepEqual(f.calls.filter(c => ['follow', 'reply', 'notify'].includes(c)), ['follow', 'reply', 'notify']);
-    assert.equal(service.runs()[0]?.matched, 1); assert.equal(service.runs()[0]?.completed, 1);
-    assert.equal(f.repo.records(w.id).find(r => r.post.id === '103')?.status, 'skipped');
+    assert.deepEqual(analyses, [['100', '102', '103']]);
+    assert.deepEqual([service.runs()[0]?.scanned, service.runs()[0]?.aiMatched], [4, 3]);
+    assert.deepEqual(f.calls.filter(c => ['follow', 'reply', 'notify'].includes(c)), ['notify', 'follow', 'reply', 'notify', 'notify']);
+    assert.equal(service.runs()[0]?.matched, 1); assert.equal(service.runs()[0]?.completed, 3);
+    assert.equal(f.repo.records(w.id).find(r => r.post.id === '103')?.status, 'done');
     assert.ok(entries.every(item => f.repo.seen(w.id, item.post.id)));
   } finally { await service.stop(); f.db.close(); }
 });
 
-test('a follow skipped after AI cannot generate a reply, count a hit or pause the workflow', async () => {
+test('an existing follow found after AI skips linked reply and continues notification without a new-follow hit', async () => {
   const f = fixture();
   const service = new WorkflowService({ ...f.deps, x: { ...f.deps.x,
-    follow: async () => ({ following: true, followedBy: true, created: false, skipReason: '已经关注' }) },
+    follow: async () => ({ following: true, followedBy: true, created: false, skipScope: 'follow' as const, skipReason: '已经关注' }) },
     generateReply: async () => { throw new Error('must not generate'); } });
   const w = f.repo.save({ ...f.input, actions: [{ type: 'follow' }, { type: 'reply', mode: 'skill' }, { type: 'notify', content: '' }] });
   try {
     await service.run(w.id);
     const run = service.runs()[0]!;
-    assert.deepEqual([run.status, run.checked, run.matched, run.completed], ['done', 1, 0, 0]);
+    assert.deepEqual([run.status, run.checked, run.matched, run.completed], ['done', 1, 0, 1]);
     assert.deepEqual([run.scanned, run.aiMatched], [1, 1]);
-    assert.deepEqual(f.repo.records(w.id)[0]?.actions.map(a => a.status), ['skipped', 'skipped', 'skipped']);
-    assert.equal(f.repo.get(w.id)?.enabled, true); assert.ok(!f.calls.includes('reply')); assert.ok(!f.calls.includes('notify'));
+    assert.deepEqual(f.repo.records(w.id)[0]?.actions.map(a => a.status), ['skipped', 'skipped', 'done']);
+    assert.equal(f.repo.get(w.id)?.enabled, true); assert.ok(!f.calls.includes('reply')); assert.ok(f.calls.includes('notify'));
   } finally { await service.stop(); f.db.close(); }
 });
 
-test('concurrent workflows share tracked follow ownership and only its creator replies', async () => {
+test('concurrent workflows share tracked follow ownership, only its creator replies, and later likes remain deduplicated', async () => {
   const f = fixture(), followingRepo = new FollowingRepository(f.db);
-  let following = false, followWrites = 0;
+  let following = false, followWrites = 0, likes = 0;
   const social = { identity: f.deps.x.identity,
     profile: async () => ({ account: { id: '2', username: 'author', name: 'Author', bio: '', fetchedAt: '' }, following, followedBy: false }),
     follow: async () => { following = true; followWrites++; return { following, followedBy: false }; },
     unfollow: async () => ({ following: false, followedBy: false }),
   };
   const tracked = new FollowingService(followingRepo, f.settings, social, async () => ({ summary: 'portrait', summaryEvidence: [] }));
-  const service = new WorkflowService({ ...f.deps, x: { ...f.deps.x, follow: tracked.follow.bind(tracked), followSkipReason: tracked.followSkipReason.bind(tracked) } });
-  const one = f.repo.save(f.input), two = f.repo.save(f.input);
+  const service = new WorkflowService({ ...f.deps, x: { ...f.deps.x, follow: tracked.follow.bind(tracked), followSkipReason: tracked.followSkipReason.bind(tracked),
+    likeState: async () => likes > 0, like: async () => { likes++; } } });
+  const input: WorkflowInput = { ...f.input, actions: [...f.input.actions, { type: 'like', probability: 100 }] };
+  const one = f.repo.save(input), two = f.repo.save(input);
   try {
     await Promise.all([service.run(one.id), service.run(two.id)]);
     assert.equal(followWrites, 1); assert.equal(f.calls.filter(c => c === 'reply').length, 1);
+    assert.equal(likes, 1);
     assert.equal(service.runs().reduce((sum, r) => sum + r.matched, 0), 1);
-    assert.equal(f.repo.records(one.id).concat(f.repo.records(two.id)).filter(r => r.status === 'done').length, 1);
+    assert.equal(f.repo.records(one.id).concat(f.repo.records(two.id)).filter(r => r.status === 'done').length, 2);
+    assert.equal(f.calls.filter(c => c === 'notify').length, 2);
   } finally { await service.stop(); await tracked.stop(); f.db.close(); }
 });
 
@@ -222,7 +229,8 @@ test('deferred replies require persisted proof of a new follow and respect a lat
       else { delete record.actions[0]!.newlyFollowed; record.actions[0]!.result = '已经关注'; f.repo.record(record); }
       await service.stop(); service = new WorkflowService(deps); limited = false;
       await service.run(w.id, true);
-      assert.equal(f.repo.pending(w.id).length, 0); assert.equal(f.repo.records(w.id)[0]?.status, 'skipped');
+      assert.equal(f.repo.pending(w.id).length, 0); assert.equal(f.repo.records(w.id)[0]?.status, optOut ? 'skipped' : 'done');
+      assert.equal(f.calls.includes('notify'), !optOut);
       assert.ok(!f.calls.includes('reply')); assert.equal(service.runs()[0]?.matched, 1); // Original new follow remains part of this round.
     } finally { await service.stop(); f.db.close(); }
   }
@@ -259,8 +267,8 @@ test('home listeners send all eligible posts together and map shuffled AI result
     }, reply: async (_identity, postId) => { sent.push(postId); return '900'; } },
     evaluateBatch: async (condition, posts) => {
       requests++; assert.equal(condition, w.condition);
-      assert.deepEqual(posts.map(post => post.id), [old, ...entries].map(item => item.post.id));
-      assert.deepEqual(sent, []);
+      assert.deepEqual(posts.map(post => post.id), [old, seen, ...entries].map(item => item.post.id));
+      if (requests === 1) assert.deepEqual(sent, []);
       return [...posts].reverse().map(post => ({ postId: post.id, matched: ['203', '211'].includes(post.id), message: '符合条件 ' + post.id }));
     },
     generateReply: async (_id, post) => { generated.push(post.id); return 'Reply ' + post.id; },
@@ -268,10 +276,12 @@ test('home listeners send all eligible posts together and map shuffled AI result
   try {
     await service.run(w.id);
     assert.equal(requests, 1); assert.deepEqual(sent, ['203', '211']); assert.deepEqual(generated, sent);
-    assert.deepEqual(service.runs().map(run => [run.status, run.checked, run.matched, run.completed]), [['done', 21, 2, 2]]);
+    assert.deepEqual(service.runs().map(run => [run.status, run.checked, run.matched, run.completed]), [['done', 22, 2, 2]]);
     assert.ok(f.repo.records(w.id).every(record => record.reason === '符合条件 ' + record.post.id));
     assert.ok([...entries, old].every(item => f.repo.seen(w.id, item.post.id)));
-    await service.run(w.id); assert.equal(requests, 1); assert.equal(sent.length, 2);
+    await service.run(w.id); assert.equal(requests, 2); assert.equal(sent.length, 2);
+    assert.equal(service.runs()[0]?.checked, 22); assert.equal(service.runs()[0]?.completed, 0);
+    assert.equal(service.runs()[0]?.skipped, 2); assert.deepEqual(generated, ['203', '211']);
   } finally { await service.stop(); f.db.close(); }
 });
 test('live batch progress reports all AI decisions before actions and retains counts when a later action fails', async () => {
@@ -451,7 +461,10 @@ test('a stale follow response is verified before subsequent workflow actions; un
       }
       throw new Error('Unexpected request');
     });
-    const w = f.repo.save(f.input), service = new WorkflowService({ ...f.deps, x });
+    const w = f.repo.save(f.input), service = new WorkflowService({ ...f.deps, x: Object.assign(x, {
+      followSkipReason: (_identity: unknown, _userId: string, _username: string, allowAlreadyFollowing = false) =>
+        !allowAlreadyFollowing && requests.includes('confirm') ? '已经关注，无需重复关注' : null,
+    }) });
     try {
       await service.run(w.id);
       const record = f.repo.records(w.id)[0]!;
@@ -505,11 +518,16 @@ test('a quota-limited read leaves posts untouched and an edited workflow cannot 
     f.deps.x.reply = async () => { quota.consume(w.accountId, 'reply'); f.calls.push('reply'); return '200'; };
     service = new WorkflowService(f.deps); await service.run(w.id, true);
     assert.equal(f.repo.pending(w.id).length, 1);
+    const oldRecordId = f.repo.pending(w.id)[0]!.id;
     f.repo.save({ ...w, actions: [{ type: 'reply', mode: 'text', text: 'changed reply' }] }, w.id);
     quota.save(w.accountId, DEFAULT_ACCOUNT_DAILY_LIMITS);
     await service.run(w.id, true);
-    assert.equal(f.repo.pending(w.id).length, 0); assert.ok(!f.calls.includes('reply'));
-    assert.ok(f.repo.records(w.id)[0]?.actions.some(action => action.result?.includes('编排已修改')));
+    assert.equal(f.repo.pending(w.id).length, 0); assert.equal(f.calls.filter(call => call === 'reply').length, 1);
+    const oldRecord = f.repo.records(w.id).find(record => record.id === oldRecordId)!;
+    assert.ok(oldRecord.actions.some(action => action.result?.includes('编排已修改')));
+    assert.equal(oldRecord.status, 'failed'); assert.equal(oldRecord.resume, undefined);
+    assert.notEqual(f.repo.records(w.id)[0]?.id, oldRecordId);
+    assert.equal(f.repo.records(w.id)[0]?.actions[0]?.replyText, 'changed reply');
   } finally { await service.stop(); f.db.close(); }
 });
 test("a restart pauses interrupted work and template replies interpolate all variables", async () => {
@@ -670,7 +688,7 @@ test("a follow that is not confirmed stops the following reply", async () => {
   f.db.close();
 });
 
-test("run once includes old unseen posts while paused and deduplicates subsequent runs", async () => {
+test("run once rereads the full latest window while paused and deduplicates successful actions", async () => {
   const f = fixture();
   const timeline = f.deps.timeline;
   f.deps.timeline = async (name, id) => {
@@ -686,16 +704,17 @@ test("run once includes old unseen posts while paused and deduplicates subsequen
     assert.equal(run.status, "running");
     await service.run(w.id); // Joins the same in-flight execution.
     assert.equal(f.repo.get(w.id)?.enabled, false);
-    assert.deepEqual(f.calls.filter(c => ["follow", "reply", "notify"].includes(c)), ["follow", "reply", "notify"]);
-    assert.deepEqual(service.runs().map(r => [r.status, r.checked, r.matched, r.completed]), [["done", 2, 1, 1]]);
+    assert.deepEqual(f.calls.filter(c => ["follow", "reply", "notify"].includes(c)), ["follow", "reply", "notify", "notify"]);
+    assert.deepEqual(service.runs().map(r => [r.status, r.checked, r.matched, r.completed]), [["done", 2, 1, 2]]);
     assert.ok(service.runs()[0]?.finishedAt);
-    assert.equal(f.repo.records(w.id).filter(record => record.status === 'done').length, 1);
+    assert.equal(f.repo.records(w.id).filter(record => record.status === 'done').length, 2);
     assert.ok(f.repo.records(w.id).some(record => record.post.id === 'old' && record.status === 'done'));
     await service.tick();
     service.runOnce(w.id);
     await service.run(w.id);
-    assert.equal(service.runs()[0]?.checked, 0);
+    assert.equal(service.runs()[0]?.checked, 2);
     assert.equal(f.calls.filter(c => c === "reply").length, 1);
+    assert.equal(f.calls.filter(c => c === "notify").length, 2);
   } finally { await service.stop(); f.db.close(); }
 });
 
@@ -836,15 +855,19 @@ test('whole-round recovery persists every hit before actions and keeps original 
     post: { ...base.post, id: String(100 + i), author: `author${i}` } }));
   const w = f.repo.save({ ...f.input, source: 'home', usernames: [], actions: [{ type: 'follow' }, { type: 'reply', mode: 'skill' }] });
   let fetches = 0, analyses = 0, draftFailure = true, followFailure = true;
+  const following = new Set<string>();
   const effects: string[] = [];
   const deps = { ...f.deps, x: { ...f.deps.x,
     home: async () => { fetches++; return items; },
+    followSkipReason: (_identity: unknown, id: string, _username: string, allowAlreadyFollowing = false) =>
+      !allowAlreadyFollowing && following.has(id) ? '已经关注，无需重复关注' : null,
     follow: async (_identity: unknown, id: string) => {
       // Even at the first side effect, the remaining hits and ALL decisions must be durable.
       assert.equal(f.repo.records(w.id).length, 3);
       assert.ok(items.every(item => f.repo.seen(w.id, item.post.id)));
       effects.push(`follow:${id}`);
       if (id === 'target-2' && followFailure) throw new Error('network lost');
+      following.add(id);
       return { following: true, followedBy: false };
     },
     reply: async (_identity: unknown, id: string) => { effects.push(`reply:${id}`); return `reply-${id}`; },
@@ -882,7 +905,8 @@ test('whole-round recovery persists every hit before actions and keeps original 
     // A later successful round gets a new ID; cumulative statistics do not leak into it.
     await service.run(w.id);
     assert.notEqual(service.runs()[0]?.id, original.id);
-    assert.deepEqual([service.runs()[0]?.scanned, service.runs()[0]?.aiMatched, service.runs()[0]?.completed], [20, 0, 0]);
+    assert.deepEqual([service.runs()[0]?.scanned, service.runs()[0]?.aiMatched, service.runs()[0]?.completed, service.runs()[0]?.skipped], [20, 3, 0, 3]);
+    assert.deepEqual([fetches, analyses], [2, 2]);
   } finally { await service.stop(); f.db.close(); }
 });
 
@@ -958,9 +982,9 @@ for (const applied of [false, true]) test(`manual retry reconciles an uncertain 
     assert.deepEqual([writes, fetches, analyses], [1, 1, 1]); // Previewing a retry does no external work.
     service.retryOnce(w.id, input); await service.run(w.id);
     assert.deepEqual([writes, fetches, analyses], [applied ? 1 : 2, 1, 1]);
-    assert.equal(service.runs()[0]?.status, 'done'); assert.equal(service.runs()[0]?.completed, 1);
+    assert.equal(service.runs()[0]?.status, 'done'); assert.equal(service.runs()[0]?.completed, applied ? 0 : 1);
     const record = f.repo.records(w.id)[0]!;
-    assert.equal(record.id, id); assert.equal(record.status, 'done'); assert.equal(record.resume, undefined);
+    assert.equal(record.id, id); assert.equal(record.status, applied ? 'skipped' : 'done'); assert.equal(record.resume, undefined);
     assert.equal(record.actions[0]?.newlyFollowed, !applied);
     assert.equal(followingRepo.list('1')[0]?.status, 'following');
     assert.equal(f.repo.get(w.id)?.enabled, true); assert.equal(f.repo.get(w.id)?.lastError, null);
@@ -990,13 +1014,13 @@ for (const mode of ['already_following', 'opt_out', 'profile_failure', 'other_ac
       if (mode === 'opt_out') followingRepo.save({ ...followingRepo.list('1')[0]!, status: 'not_following' });
       if (mode === 'other_actor') {
         const record = f.repo.records(w.id)[0]!;
-        f.repo.record({ ...record, resume: { ...record.resume!, actorId: '99' } });
+        f.repo.record({ ...record, actorId: '99', resume: { ...record.resume!, actorId: '99' } });
       }
       service.retryOnce(w.id, retryInput(service, w.id)); await service.run(w.id);
-      assert.equal(writes, 1); assert.ok(!f.calls.includes('reply')); assert.ok(!f.calls.includes('notify'));
+      assert.equal(writes, 1); assert.ok(!f.calls.includes('reply')); assert.equal(f.calls.includes('notify'), mode === 'already_following');
       const failed = mode === 'profile_failure' || mode === 'other_actor';
       assert.equal(service.runs()[0]?.status, failed ? 'failed' : 'done');
-      assert.equal(f.repo.records(w.id)[0]?.status, failed ? (mode === 'other_actor' ? 'failed' : 'uncertain') : 'skipped');
+      assert.equal(f.repo.records(w.id)[0]?.status, failed ? (mode === 'other_actor' ? 'failed' : 'uncertain') : mode === 'already_following' ? 'done' : 'skipped');
       assert.equal(f.repo.get(w.id)?.enabled, !failed);
       if (mode === 'opt_out' || mode === 'other_actor') assert.equal(reads, 1);
     } finally { await service.stop(); await tracked.stop(); f.db.close(); }

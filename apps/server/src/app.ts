@@ -99,9 +99,15 @@ export function createApp(options: AppOptions = {}) {
   });
   const trackedActions = {
     identity: socialActions.identity.bind(socialActions), home: socialActions.home.bind(socialActions),
+    homePage: socialActions.homePage.bind(socialActions),
     follow: followingService.follow.bind(followingService), reply: socialActions.reply.bind(socialActions), relationship: socialActions.relationship.bind(socialActions),
     followSkipReason: followingService.followSkipReason.bind(followingService),
     retryFollow: followingService.retryFollow.bind(followingService),
+    notificationsPage: socialActions.notificationsPage.bind(socialActions),
+    ownPosts: socialActions.ownPosts.bind(socialActions),
+    repliesPage: socialActions.repliesPage.bind(socialActions),
+    like: socialActions.like.bind(socialActions),
+    likeState: socialActions.likeState.bind(socialActions),
   };
   const outreach = new OutreachService(new OutreachRepository(database), trackedActions, new MutualFollowClassifier(ai));
   const assistantService = new AssistantService(assistantRepository, settingsRepository.configuration, ai, xClient);

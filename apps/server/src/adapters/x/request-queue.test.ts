@@ -58,16 +58,13 @@ test('shutdown cancels the wait and every queued request without spending quota 
   await assert.rejects(queue.run(async () => { sends++; }), /服务正在停止/);
 });
 
-test('reader and action clients share spacing across accounts; Cookie edits and daily limits are checked at send time', async () => {
+test('task reads dispatch immediately while writes share spacing across accounts and recheck credentials and quota', async () => {
   const db = openDatabase(':memory:'), settings = new SettingsRepository(db);
   const a = settings.configuration.saveAccount({ name: 'A', username: 'actor_a', cookie: 'auth_token=fake-a; ct0=csrf; twid=u%3D1' });
   const b = settings.configuration.saveAccount({ name: 'B', username: 'actor_b', cookie: 'auth_token=fake-b; ct0=csrf; twid=u%3D2' });
-  let now = 0;
-  let onWait = () => { assert.equal(settings.configuration.requestLimits.view(b.id).used.reply, 0); };
+  let now = 0, onWait = () => {};
   const calls: Array<{ at: number; path: string; cookie: string }> = [];
-  const queue = new XRequestQueue({ now: () => now, wait: async ms => {
-    now += ms; onWait();
-  } });
+  const queue = new XRequestQueue({ now: () => now, wait: async ms => { now += ms; onWait(); } });
   const mock: typeof fetch = async (url, init) => {
     assert.equal(init?.signal?.aborted, false);
     const path = new URL(String(url)).pathname;
@@ -79,30 +76,40 @@ test('reader and action clients share spacing across accounts; Cookie edits and 
   };
   const reader = new XClient(settings, queue, mock), actions = new OutreachXClient(settings, queue, mock);
   try {
-    await withQueuedXRequests(() => Promise.all([reader.fetchHomePosts(a.id), actions.reply(actions.identity(b.id), '100', 'Reply')]));
-    assert.deepEqual(calls.map(call => call.at), [0, 10_500]);
+    await withQueuedXRequests(async () => {
+      await reader.fetchHomePosts(a.id);
+      await actions.reply(actions.identity(b.id), '100', 'Reply');
+      await reader.fetchHomePosts(a.id);
+      await actions.reply(actions.identity(a.id), '101', 'Another reply');
+    });
+    assert.deepEqual(calls.map(call => call.at), [0, 500, 1000, 11_000]);
     assert.match(calls[0]!.cookie, /fake-a/); assert.match(calls[1]!.cookie, /fake-b/);
-    assert.equal(settings.configuration.requestLimits.view(b.id).used.reply, 1);
-    // The next read is queued with A's old credentials. Changing them must not send those credentials.
+    assert.equal(settings.configuration.requestLimits.view(a.id).used.home, 2);
+    // Each write captured its credentials before waiting. Both checks remain at actual send time.
     onWait = () => {
-      settings.configuration.saveAccount({ ...a, cookie: 'auth_token=new; ct0=csrf; twid=u%3D1' }, a.id);
-      const limits = settings.configuration.requestLimits.limits(b.id);
-      settings.configuration.requestLimits.save(b.id, { ...limits, reply: 0 });
+      settings.configuration.saveAccount({ ...b, cookie: 'auth_token=new; ct0=csrf; twid=u%3D2' }, b.id);
+      const limits = settings.configuration.requestLimits.limits(a.id);
+      settings.configuration.requestLimits.save(a.id, { ...limits, reply: 0, home: 0 });
     };
-    const used = settings.configuration.requestLimits.view(b.id).used;
-    const cancelled = await withQueuedXRequests(() => Promise.allSettled([reader.fetchHomePosts(a.id), actions.reply(actions.identity(b.id), '101', 'Another reply')]));
+    const usedA = settings.configuration.requestLimits.view(a.id).used;
+    const usedB = settings.configuration.requestLimits.view(b.id).used;
+    const cancelled = await withQueuedXRequests(() => Promise.allSettled([
+      actions.reply(actions.identity(b.id), '102', 'Stale cookie'),
+      actions.reply(actions.identity(a.id), '103', 'No quota'),
+    ]));
     assert.equal(cancelled[0]!.status, 'rejected');
     if (cancelled[0]!.status === 'rejected') assert.match(cancelled[0]!.reason.message, /排队期间账号 Cookie 已修改/);
     assert.equal(cancelled[1]!.status, 'rejected');
     if (cancelled[1]!.status === 'rejected') assert.match(cancelled[1]!.reason.message, /已禁止回复/);
-    assert.equal(calls.length, 2);
-    assert.equal(settings.configuration.requestLimits.view(a.id).used.home, 1);
-    assert.deepEqual(settings.configuration.requestLimits.view(b.id).used, used);
-    assert.equal(now, 21_000); // Neither cancelled request adds a cooldown.
+    await assert.rejects(withQueuedXRequests(() => reader.fetchHomePosts(a.id)), /已禁止抓取首页/);
+    assert.equal(calls.length, 4);
+    assert.deepEqual(settings.configuration.requestLimits.view(a.id).used, usedA);
+    assert.deepEqual(settings.configuration.requestLimits.view(b.id).used, usedB);
+    assert.equal(now, 21_500); // Blocked writes and reads never reserve another cooldown.
   } finally { queue.stop(); db.close(); }
 });
 
-test('manual account tests bypass the queue while workflow reads and writes retain spacing without delaying AI', async () => {
+test('manual account tests and workflow reads bypass the write queue without delaying AI', async () => {
   let now = 0;
   const logs: TraceEntry[] = [];
   const calls: Array<{ name: string; at: number }> = [];
@@ -136,7 +143,7 @@ test('manual account tests bypass the queue while workflow reads and writes reta
     } while (run.status === 'running' && Date.now() < deadline);
     assert.equal(run.status, 'done', run.error);
     assert.deepEqual(calls.filter(call => call.name !== 'AI'), [
-      { name: 'HomeTimeline', at: 0 }, { name: 'HomeTimeline', at: 200 }, { name: 'CreateTweet', at: 10_400 },
+      { name: 'HomeTimeline', at: 0 }, { name: 'HomeTimeline', at: 200 }, { name: 'CreateTweet', at: 400 },
     ]);
     assert.equal(calls.find(call => call.name === 'AI')?.at, 400);
     const chain = logs.filter(entry => entry.context.runId === run.id);
@@ -153,7 +160,7 @@ test('manual account tests bypass the queue while workflow reads and writes reta
     // The separate manual account test has its own HTTP trace, not the workflow's identity.
     assert.ok(logs.some(entry => entry.event === 'http.request' && entry.context.route === `/api/accounts/${account.id}/test` && !entry.context.runId));
     assert.ok(logs.some(entry => entry.event === 'http.request' && entry.context.requestMode === 'direct' && !entry.context.runId));
-    assert.ok(chain.filter(entry => entry.event === 'http.request' && entry.context.system === 'X').every(entry => entry.context.requestMode === 'queued'));
+    assert.deepEqual(chain.filter(entry => entry.event === 'http.request' && entry.context.system === 'X').map(entry => entry.context.requestMode), ['direct', 'queued']);
   } finally { await app.close(); }
 });
 
@@ -161,19 +168,48 @@ test('direct requests bypass a busy task queue but keep guards, quotas and shutd
   let now = 0, sends = 0, checks = 0;
   const waiting = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
   const queue = new XRequestQueue({ now: () => now, wait: async ms => { waiting.resolve(); await release.promise; now += ms; } });
-  await withQueuedXRequests(() => queue.request(async () => { sends++; }));
-  const task = withQueuedXRequests(() => queue.request(async () => { sends++; }, () => { checks++; }));
+  await withQueuedXRequests(() => queue.request('write', async () => { sends++; }));
+  const task = withQueuedXRequests(() => queue.request('write', async () => { sends++; }, () => { checks++; }));
   try {
     await waiting.promise;
-    await queue.request(async () => { sends++; }, () => { checks++; });
+    await queue.request('write', async () => { sends++; }, () => { checks++; });
     assert.equal(sends, 2); assert.equal(checks, 1); assert.equal(now, 0);
-    await assert.rejects(queue.request(async () => { sends++; }, () => { throw new Error('quota exhausted'); }), /quota exhausted/);
-    await assert.rejects(withXRequestGuard(() => { throw new Error('cancelled'); }, () => queue.request(async () => { sends++; })), /cancelled/);
-    assert.equal(sends, 2);
-    release.resolve(); await task;
-    assert.equal(now, 10_000); assert.equal(sends, 3); assert.equal(checks, 2);
-    queue.stop();
-    await assert.rejects(queue.request(async () => { sends++; }), /服务正在停止/);
+    await withQueuedXRequests(() => queue.request('read', async () => { sends++; }, () => { checks++; }));
+    assert.equal(sends, 3); assert.equal(checks, 2); assert.equal(now, 0);
+    await assert.rejects(queue.request('write', async () => { sends++; }, () => { throw new Error('quota exhausted'); }), /quota exhausted/);
+    await assert.rejects(withXRequestGuard(() => { throw new Error('cancelled'); }, () => queue.request('write', async () => { sends++; })), /cancelled/);
+    await assert.rejects(withQueuedXRequests(() => withXRequestGuard(() => { throw new Error('cancelled'); }, () =>
+      queue.request('write', async () => { sends++; }))), /cancelled/);
     assert.equal(sends, 3);
+    release.resolve(); await task;
+    assert.equal(now, 10_000); assert.equal(sends, 4); assert.equal(checks, 3);
+    queue.stop();
+    await assert.rejects(queue.request('write', async () => { sends++; }), /服务正在停止/);
+    assert.equal(sends, 4);
   } finally { release.resolve(); queue.stop(); await task.catch(() => {}); }
+});
+
+test('task reads never wait or reset the write cooldown and retain cancellation, quota and shutdown checks', async () => {
+  let now = 0, sent = 0, quota = 0;
+  const waits: number[] = [];
+  const queue = new XRequestQueue({ now: () => now, wait: async ms => { waits.push(ms); now += ms; } });
+  const send = async () => { sent++; };
+  const consume = () => { quota++; };
+  try {
+    await withQueuedXRequests(async () => {
+      await queue.request('write', send, consume);
+      now = 2_000;
+      await queue.request('read', send, consume);
+      now = 4_000;
+      await queue.request('read', send, consume);
+      await assert.rejects(queue.request('read', send, () => { throw new Error('quota exhausted'); }), /quota exhausted/);
+      await assert.rejects(withXRequestGuard(() => { throw new Error('cancelled'); }, () => queue.request('read', send, consume)), /cancelled/);
+      assert.deepEqual(waits, []); assert.equal(sent, 3); assert.equal(quota, 3);
+      await queue.request('write', send, consume);
+      assert.deepEqual(waits, [6_000]); assert.equal(now, 10_000);
+      queue.stop();
+      await assert.rejects(queue.request('read', send, consume), /服务正在停止/);
+      assert.equal(sent, 4); assert.equal(quota, 4);
+    });
+  } finally { queue.stop(); }
 });

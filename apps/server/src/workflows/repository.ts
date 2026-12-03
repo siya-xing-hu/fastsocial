@@ -88,7 +88,7 @@ export class WorkflowRepository {
       db.exec('BEGIN IMMEDIATE');
       try {
         for (const original of this.list()) {
-          if (original.source === 'home') continue;
+          if (['home', 'notifications', 'own_replies'].includes(original.source)) continue;
           const names = [...new Set(original.usernames.map(u => u.replace(/^@/, '').toLowerCase()))];
           for (const [index, username] of names.entries()) {
             const id = index === 0 ? original.id : randomUUID();
@@ -153,10 +153,15 @@ export class WorkflowRepository {
       lastCheckedAt: targetChanged ? null : current?.lastCheckedAt ?? null,
       lastSeenPostId: targetChanged ? null : current?.lastSeenPostId ?? null,
       postScan: targetChanged || current?.accountId !== input.accountId ? null : current?.postScan ?? null,
+      interactionScan: targetChanged || current?.accountId !== input.accountId
+        || (input.source === 'own_replies' && (current?.ownPostLimit ?? 5) !== (input.ownPostLimit ?? 5))
+        ? null : current?.interactionScan ?? null,
       lastError: null,
       retryAt: null,
       resumeEnabledAfterFailure: false,
     };
+    if (targetChanged || (current && current.accountId !== input.accountId))
+      this.db.prepare('DELETE FROM workflow_seen WHERE workflow_id=?').run(id);
     this.write(value);
     return value;
   }
@@ -190,6 +195,33 @@ export class WorkflowRepository {
         )
         .all(id) as { value: string }[]
     ).map((r) => JSON.parse(r.value));
+  }
+  /** Match durable send results, not the paginated execution-history UI. */
+  actionHistory(workflowId: string, actorId: string, accountId: string, postIds: string[]): Map<string, Map<string, 'done' | 'uncertain'>> {
+    const history = new Map<string, Map<string, 'done' | 'uncertain'>>();
+    const ids = [...new Set(postIds)];
+    if (!ids.length) return history;
+    const rows = this.db.prepare(`SELECT value FROM workflow_records WHERE workflow_id=?
+      AND json_extract(value, '$.post.id') IN (${ids.map(() => '?').join(',')})
+      AND (COALESCE(NULLIF(json_extract(value, '$.actorId'), ''), NULLIF(json_extract(value, '$.resume.actorId'), '')) = ?
+        OR (COALESCE(NULLIF(json_extract(value, '$.actorId'), ''), NULLIF(json_extract(value, '$.resume.actorId'), '')) IS NULL
+          AND json_extract(value, '$.accountId') = ?))`).all(workflowId, ...ids, actorId, accountId) as { value: string }[];
+    for (const row of rows) {
+      const record = JSON.parse(row.value) as WorkflowRecord;
+      const ordinals = new Map<string, number>();
+      for (const action of record.actions) {
+        const ordinal = ordinals.get(action.type) ?? 0;
+        ordinals.set(action.type, ordinal + 1);
+        if (action.type !== 'reply' && action.type !== 'notify') continue;
+        const state = action.status === 'done' ? 'done' : action.status === 'running' || action.status === 'uncertain' ? 'uncertain' : null;
+        if (!state) continue;
+        const actions = history.get(record.post.id) ?? new Map<string, 'done' | 'uncertain'>();
+        const key = `${action.type}:${ordinal}`;
+        if (actions.get(key) !== 'done') actions.set(key, state);
+        history.set(record.post.id, actions);
+      }
+    }
+    return history;
   }
   record(value: WorkflowRecord): void {
     this.db
@@ -232,6 +264,16 @@ export class WorkflowRepository {
     } catch (error) {
       this.db.exec('ROLLBACK TO workflow_checkpoint'); this.db.exec('RELEASE workflow_checkpoint'); throw error;
     }
+  }
+  likeState(actorId: string, postId: string): 'pending' | 'done' | 'uncertain' | undefined {
+    const row = this.db.prepare('SELECT value FROM settings WHERE key=?').get(`workflow_like:${actorId}:${postId}`) as { value: string } | undefined;
+    return row ? JSON.parse(row.value).status : undefined;
+  }
+  saveLikeState(actorId: string, postId: string, status: 'pending' | 'done' | 'uncertain' | null): void {
+    const key = `workflow_like:${actorId}:${postId}`;
+    if (status === null) this.db.prepare('DELETE FROM settings WHERE key=?').run(key);
+    else this.db.prepare('INSERT INTO settings VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
+      .run(key, JSON.stringify({ status }));
   }
   recover(): void {
     for (const w of this.list()) {

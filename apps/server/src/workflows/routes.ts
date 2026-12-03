@@ -1,6 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import type { WorkflowAction, WorkflowInput, WorkflowRetryInput } from "@fast-social/contracts";
-import { RANDOM_WORKFLOW_ACCOUNT, replyElements } from "@fast-social/contracts";
+import { MAX_WORKFLOW_PAGES, RANDOM_WORKFLOW_ACCOUNT, replyElements, workflowPageLimit } from "@fast-social/contracts";
 import { record, string } from "../configuration/routes.ts";
 import type { SettingsRepository } from "../repositories/settings-repository.ts";
 import { ValidationError } from "../http/validation.ts";
@@ -14,9 +14,20 @@ export function validateWorkflow(
     accountId = r.accountId === undefined ? RANDOM_WORKFLOW_ACCOUNT : string(r.accountId, "执行账号");
   if (accountId !== RANDOM_WORKFLOW_ACCOUNT && !settings.configuration.accounts().some((a) => a.id === accountId))
     throw new ValidationError("执行账号不存在");
-  if (!["user", "home"].includes(String(r.source)))
+  if (!["user", "home", "notifications", "own_replies"].includes(String(r.source)))
     throw new ValidationError("监听来源无效");
-  if (r.source === 'home' && accountId === RANDOM_WORKFLOW_ACCOUNT) throw new ValidationError('账号首页监听需要指定账号');
+  const maxPages = r.maxPages === undefined ? workflowPageLimit({ source: r.source as WorkflowInput['source'] }) : r.maxPages;
+  if (!Number.isInteger(maxPages) || Number(maxPages) < 1 || Number(maxPages) > MAX_WORKFLOW_PAGES)
+    throw new ValidationError(`每轮抓取页数需为 1–${MAX_WORKFLOW_PAGES} 的整数`);
+  if (r.aiFilterEnabled !== undefined && typeof r.aiFilterEnabled !== 'boolean')
+    throw new ValidationError('AI 筛选开关无效');
+  const aiFilterEnabled = r.aiFilterEnabled !== false;
+  if (!aiFilterEnabled && r.condition !== undefined && typeof r.condition !== 'string')
+    throw new ValidationError('判断条件格式无效');
+  if (r.source !== 'user' && accountId === RANDOM_WORKFLOW_ACCOUNT) throw new ValidationError(r.source === 'home' ? '账号首页监听需要指定账号' : '通知和自己的评论监听需要指定账号');
+  const ownPostLimit = r.ownPostLimit ?? 5;
+  if (r.source === 'own_replies' && (!Number.isInteger(ownPostLimit) || Number(ownPostLimit) < 1 || Number(ownPostLimit) > 20))
+    throw new ValidationError('检查原帖数量需为 1–20 条');
   if (
     !Array.isArray(r.usernames) ||
     r.usernames.some(
@@ -49,6 +60,12 @@ export function validateWorkflow(
   const actions: WorkflowAction[] = r.actions.map((v) => {
     const a = record(v);
     if (a.type === "follow") return { type: "follow" };
+    if (a.type === 'like') {
+      const probability = a.probability ?? 100;
+      if (!Number.isInteger(probability) || Number(probability) < 1 || Number(probability) > 100)
+        throw new ValidationError('点赞概率需为 1–100 的整数');
+      return { type: 'like', probability: Number(probability) };
+    }
     if (a.type === "notify")
       return {
         type: "notify",
@@ -91,8 +108,11 @@ export function validateWorkflow(
     name: string(r.name, "编排名称"),
     accountId,
     source: r.source as WorkflowInput["source"],
-    usernames: r.source === "home" ? [] : usernames,
-    condition: string(r.condition, "判断条件"),
+    maxPages: Number(maxPages),
+    usernames: r.source === "user" ? usernames : [],
+    ...(r.source === "own_replies" ? { ownPostLimit: Number(ownPostLimit) } : {}),
+    aiFilterEnabled,
+    condition: aiFilterEnabled ? string(r.condition, "判断条件") : (r.condition as string | undefined)?.trim() ?? '',
     intervalMinutes: Number(r.intervalMinutes),
     enabled: r.enabled,
     actions,

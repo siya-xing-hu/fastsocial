@@ -9,6 +9,10 @@ export interface SocialPost {
   url: string;
   quotedText?: string;
   replyToId?: string;
+  authorId?: string;
+  replyToUserId?: string;
+  conversationId?: string;
+  liked?: boolean;
   quotedPostId?: string;
   type: "post" | "reply" | "repost";
 }

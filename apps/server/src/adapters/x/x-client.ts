@@ -151,7 +151,7 @@ export class XClient {
     const post = operation.method === "POST";
     const query = new URLSearchParams(Object.entries(parameters).map(([key, value]) => [key, JSON.stringify(value)]));
     const url = `https://x.com/i/api/graphql/${operation.id}/${operation.name}${post ? "" : `?${query}`}`;
-    return this.requests.request(async () => {
+    return this.requests.request('read', async () => {
       const response = await this.fetchImpl(url, {
         ...(post ? { method: "POST", body: JSON.stringify({ ...parameters, queryId: operation.id }) } : {}),
         signal: AbortSignal.timeout(15_000),

@@ -13,17 +13,19 @@ export interface WorkflowProgressSnapshot {
   examined: string[];
   decisions: [string, boolean][];
   completed: string[];
+  skipped?: string[];
   confirmedFollows: string[];
   current?: { index: number; postIds: string[] };
 }
 
-/** Follow workflows count confirmed new relationships as hits; other workflows count AI matches. */
+/** Follow workflows count new relationships as hits; other workflows count accepted candidates. */
 export class WorkflowProgress {
   private batches = new Map<number, { index: number; postIds: string[] }>();
   private examined = new Set<string>();
   private scanned = new Set<string>();
   private decisions = new Map<string, boolean>();
   private completed = new Set<string>();
+  private skipped = new Set<string>();
   private confirmedFollows = new Set<string>();
   private current?: { index: number; postIds: string[] };
   private readonly run: WorkflowRun;
@@ -34,13 +36,14 @@ export class WorkflowProgress {
       this.batches = new Map(saved.batches.map(batch => [batch.index, batch]));
       this.scanned = new Set(saved.scanned); this.examined = new Set(saved.examined);
       this.decisions = new Map(saved.decisions); this.completed = new Set(saved.completed);
+      this.skipped = new Set(saved.skipped ?? []);
       this.confirmedFollows = new Set(saved.confirmedFollows); this.current = saved.current;
     }
     this.sync();
   }
   snapshot(): WorkflowProgressSnapshot {
     return { batches: [...this.batches.values()], scanned: [...this.scanned], examined: [...this.examined],
-      decisions: [...this.decisions], completed: [...this.completed], confirmedFollows: [...this.confirmedFollows], current: this.current };
+      decisions: [...this.decisions], completed: [...this.completed], skipped: [...this.skipped], confirmedFollows: [...this.confirmedFollows], current: this.current };
   }
 
   report = (update: AnalysisProgress): void => {
@@ -58,20 +61,31 @@ export class WorkflowProgress {
     for (const id of postIds) this.scanned.add(id);
     this.sync();
   };
+  accept(postIds: string[]): void {
+    this.current = { index: 1, postIds: [...new Set(postIds)] };
+    this.batches.set(1, this.current);
+    for (const id of postIds) {
+      this.scanned.add(id); this.examined.add(id); this.decisions.set(id, true);
+    }
+    this.run.phase = 'actions';
+    this.sync();
+  }
   actions(postId: string): void {
     this.run.phase = 'actions';
     this.current = [...this.batches.values()].find(batch => batch.postIds.includes(postId));
     this.sync();
   }
-  complete(postId: string): void { this.completed.add(postId); this.sync(); }
+  complete(postId: string): void { this.skipped.delete(postId); this.completed.add(postId); this.sync(); }
+  skip(postId: string): void { this.completed.delete(postId); this.skipped.add(postId); this.sync(); }
   followed(postId: string): void { this.confirmedFollows.add(postId); this.sync(); }
   private matched(postId: string): boolean { return this.requireNewFollow ? this.confirmedFollows.has(postId) : !!this.decisions.get(postId); }
   private sync(): void {
     this.run.scanned = this.scanned.size;
-    this.run.aiMatched = [...this.decisions.values()].filter(Boolean).length;
+    this.run.aiMatched = this.run.aiFilterEnabled === false ? 0 : [...this.decisions.values()].filter(Boolean).length;
     this.run.checked = this.examined.size;
     this.run.matched = [...this.decisions.keys()].filter(id => this.matched(id)).length;
     this.run.completed = this.completed.size;
+    this.run.skipped = this.skipped.size;
     this.run.batch = this.current ? { index: this.current.index, total: this.current.postIds.length,
       checked: this.current.postIds.filter(id => this.examined.has(id)).length,
       matched: this.current.postIds.filter(id => this.matched(id)).length,

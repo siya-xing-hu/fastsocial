@@ -18,7 +18,7 @@
 import { ref } from "vue";
 import {
   ArrowDown, ArrowLeft, ArrowUp, Bell, Braces, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ClipboardPenLine, Copy,
-  FileText, FlaskConical, History, Loader2, MessageSquare, MoreHorizontal, Pencil, Play, Plus,
+  FileText, FlaskConical, Heart, History, Loader2, MessageSquare, MoreHorizontal, Pencil, Play, Plus,
   RefreshCw, RotateCcw, Save, Send, Settings2, Square, Trash2, UserRound, UserRoundPlus, UserRoundMinus, X,
 } from "lucide-vue-next";
 
@@ -29,7 +29,7 @@ const icons = {
   previous: ChevronLeft, next: ChevronRight,
   expand: ChevronDown, collapse: ChevronUp,
   fill: ClipboardPenLine, send: Send, settings: Settings2, chat: MessageSquare, history: History,
-  profile: UserRound, follow: UserRoundPlus, unfollow: UserRoundMinus, reply: MessageSquare, notify: Bell, stop: Square, more: MoreHorizontal,
+  profile: UserRound, follow: UserRoundPlus, unfollow: UserRoundMinus, like: Heart, reply: MessageSquare, notify: Bell, stop: Square, more: MoreHorizontal,
 };
 withDefaults(defineProps<{
   action: keyof typeof icons;

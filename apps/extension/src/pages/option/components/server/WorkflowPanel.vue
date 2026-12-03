@@ -3,7 +3,7 @@
     <header class="page-heading">
       <div>
         <h2>动作监听</h2>
-        <p class="subtitle">监听 Post，判断条件，再按顺序执行动作。</p>
+        <p class="subtitle">监听 Post 或收到的 Reply，可选 AI 筛选，再按顺序执行动作。</p>
       </div>
       <ActionButton action="add" label="新建编排" v-if="!draft" :disabled="busy || !settings" @click="edit()" /><ActionButton action="back" label="返回列表" v-else :disabled="busy" @click="draft = null" />
     </header>
@@ -16,10 +16,10 @@
           <ActionButton action="refresh" label="刷新编排" :disabled="busy" @click="load" :loading="loading" />
         </div>
         <div v-if="!workflows.length" class="empty">
-          创建编排，选择监听范围和命中后的动作。
+          创建编排，选择监听范围和要执行的动作。
         </div>
         <div v-else class="overflow-auto">
-          <table class="data-table">
+          <table class="data-table workflow-table">
             <thead>
               <tr>
                 <th>编排</th>
@@ -50,18 +50,16 @@
                   </div>
                 </td>
                 <td>
-                  {{
-                    w.source === "home"
-                      ? "账号首页"
-                      : "指定用户"
-                  }}
-                  <div class="muted">
+                  {{ sourceLabels[w.source] }}
+                  <div v-if="w.source === 'user'" class="muted">
                     {{ w.usernames.map((u) => "@" + u).join(", ") }}
                   </div>
+                  <div v-else-if="w.source === 'own_replies'" class="muted">最近 {{ w.ownPostLimit ?? 5 }} 条原帖</div>
+                  <div class="muted">每轮最多 {{ workflowPageLimit(w) }} {{ w.source === 'own_replies' ? '页评论' : '页' }}</div>
                 </td>
                 <td>
                   <span v-for="(a, i) in w.actions" :key="i" class="text-xs"
-                    >{{ i ? " → " : "" }}{{ labels[a.type] }}</span
+                    >{{ i ? " → " : "" }}{{ actionDescription(a) }}</span
                   >
                   <span v-if="!w.actions.length" class="muted">未添加动作</span>
                 </td>
@@ -103,7 +101,8 @@
               placeholder="产品发布通知" /></label
           ><label class="field"
             >执行账号<select v-model="draft.accountId" class="input">
-              <option :value="RANDOM_WORKFLOW_ACCOUNT" :disabled="draft.source === 'home'">随机账号{{ draft.source === 'home' ? '（首页需指定账号）' : '' }}</option>
+              <option v-if="draft.source !== 'user'" value="" disabled>请选择账号</option>
+              <option :value="RANDOM_WORKFLOW_ACCOUNT" :disabled="draft.source !== 'user'">随机账号{{ draft.source !== 'user' ? '（此来源需指定账号）' : '' }}</option>
               <option v-for="a in settings?.accounts" :key="a.id" :value="a.id">
                 {{ a.name }}
               </option>
@@ -122,31 +121,45 @@
         <div class="panel-heading">1 · 监听范围</div>
         <div class="panel-body form-grid">
           <label class="field"
-            >来源<select v-model="draft.source" class="input">
+            >来源<select v-model="draft.source" class="input" @change="sourceChanged">
               <option value="user">指定用户</option>
               <option value="home">账号首页</option>
+              <option value="notifications">我的通知</option>
+              <option value="own_replies">我的 Post 收到的 Reply</option>
             </select></label
-          ><label v-if="draft.source !== 'home'" class="field"
+          ><label class="field">每轮最多抓取页数<input v-model.number="draft.maxPages" name="maxPages" class="input" type="number" min="1" :max="MAX_WORKFLOW_PAGES" step="1" /><small v-if="draft.source === 'own_replies'" class="muted">每轮从最新首屏开始，页数为所选原帖合计的评论页数。原帖列表另读取 1 页，不计入此上限。</small><small v-else class="muted">每轮从最新首屏开始，最多 {{ MAX_WORKFLOW_PAGES }} 页；没有更多内容时提前停止。</small></label
+          ><label v-if="draft.source === 'user'" class="field"
             >目标用户<input
               v-model="usernames"
               class="input"
               placeholder="@username"
           /></label>
-          <p v-else class="muted self-end pb-2">
+          <p v-else-if="draft.source === 'home'" class="muted self-end pb-2">
             使用所选账号的首页，监听其中不同用户的 Post。
           </p>
+          <p v-else-if="draft.source === 'notifications'" class="muted self-end pb-2">
+            从通知中监听别人直接回复该账号的 Reply，包括回复该账号发布的 Reply；不处理仅提及、点赞或关注通知。
+          </p>
+          <template v-else-if="draft.source === 'own_replies'">
+            <label class="field">最近原帖数量<input v-model.number="draft.ownPostLimit" class="input" type="number" min="1" max="20" step="1" /></label>
+            <p class="muted">读取所选账号最近原帖收到的直接评论，动作针对评论 Reply 执行。</p>
+          </template>
         </div>
       </article>
       <article class="panel">
-        <div class="panel-heading">2 · 判断条件</div>
+        <div class="panel-heading">
+          <span>2 · 判断条件</span>
+          <div class="flex items-center gap-2"><span class="muted">AI 筛选</span><ToggleSwitch :model-value="draft.aiFilterEnabled !== false" label="AI 筛选" @update:model-value="draft.aiFilterEnabled = $event" /></div>
+        </div>
         <div class="panel-body">
-          <label class="field"
+          <label v-if="draft.aiFilterEnabled !== false" class="field"
             >AI 判断 Prompt<textarea
               v-model="draft.condition"
               class="input"
               placeholder="例如：当用户发布新产品或开放试用时。若希望每条新帖都通知，可填写“所有新帖”。"
             />
           </label>
+          <p v-else class="muted">直接对来源中符合执行规则的内容执行动作。点赞概率、已执行动作检查和关注保护仍然生效；使用回复 Skill 的动作仍会调用 AI 生成回复。</p>
         </div>
       </article>
       <article class="panel">
@@ -165,8 +178,12 @@
               </div>
             </div>
             <p v-if="a.type === 'follow'" class="muted">
-              关注命中 Post 的作者。
+              关注当前 Post 的作者。已关注时仅跳过关注步骤，点赞等后续动作继续；关注后回复仍只针对本次新关注成功的目标。
             </p>
+            <div v-if="a.type === 'like'" class="form-grid">
+              <label class="field">点赞概率（%）<input v-model.number="a.probability" class="input" type="number" min="1" max="100" step="1" /></label>
+              <p class="muted self-end pb-2">对待处理的 Post 或 Reply 点赞。100% 表示每条都点赞；随机跳过仅影响点赞，后续动作继续执行，已赞内容不会重复点赞。</p>
+            </div>
             <label v-if="a.type === 'notify'" class="field"
               >Telegram 通知内容<input
                 v-model="a.content"
@@ -224,7 +241,7 @@
 </template>
 <script setup lang="ts">
 import ActionButton from "../../../../components/ui/ActionButton.vue";
-import { RANDOM_WORKFLOW_ACCOUNT, renderPrompt, replyElements } from '@fast-social/contracts';
+import { RANDOM_WORKFLOW_ACCOUNT, renderPrompt, replyElements, workflowConfiguration, workflowPageLimit, MAX_WORKFLOW_PAGES } from '@fast-social/contracts';
 import { onMounted, onUnmounted, ref } from "vue";
 import type {
   Workflow,
@@ -241,7 +258,9 @@ import UserPortraitDialog from "./UserPortraitDialog.vue";
 import { requestLocalService } from "../../../../common/local-service";
 import { confirmOperation } from '../../../../components/ui/confirm-operation';
 import { useServerAdminContext } from "../../use-server-admin";
-import { workflowRunMessage as runMessage } from '../../workflow-run-message';
+import { workflowRunMessage as runMessage, workflowRunCounts } from '../../workflow-run-message';
+import { workflowSourceLabels as sourceLabels, workflowActionLabels as labels,
+  workflowActionDescription as actionDescription, workflowEffectDescription, uncertainManualActions } from '../../workflow-effects';
 const { settings, showNotice } = useServerAdminContext();
 const workflows = ref<Workflow[]>([]),
   loading = ref(false),
@@ -249,8 +268,7 @@ const workflows = ref<Workflow[]>([]),
   error = ref(""),
   draft = ref<(WorkflowInput & { id?: string }) | null>(null),
   usernames = ref("");
-const actionTypes = ['follow', 'reply', 'notify'] as const;
-const labels = { follow: "关注作者", reply: "回复 Post", notify: "发送通知" };
+const actionTypes = ['follow', 'like', 'reply', 'notify'] as const;
 const detailsOpen = ref(false),
   detailsTitle = ref(""),
   details = ref<{ title: string; text: string }[]>([]);
@@ -326,8 +344,11 @@ async function pollRuns() {
   }
 }
 async function runOnce(w: Workflow) {
-  if (busy.value || !await confirmOperation({title: '确认立即执行', message: workflowEffect(w)})) return;
+  if (busy.value) return;
+  const key = operationKey(w);
+  if (!await confirmOperation({title: '确认立即执行', message: workflowEffect(w)})) return;
   if (busy.value || disposed || runs.value[w.id]?.status === 'running') return;
+  if (!currentOperation(w.id, key)) return;
   await perform(async () => {
     const run = await requestLocalService<WorkflowRun>(`/api/workflows/${w.id}/run`, { method: "POST" });
     runs.value[w.id] = run;
@@ -343,16 +364,16 @@ async function retry(w: Workflow) {
   busy.value = true;
   try {
     const plan = await requestLocalService<WorkflowRetryPlan>(`/api/workflows/${w.id}/retry`);
-    const uncertain = plan.records.flatMap(r => r.actions.filter(a => a.status === 'uncertain' && a.type !== 'follow')
-      .map(a => `${labels[a.type]} @${r.post.author}（Post ${r.post.id}）`));
+    const uncertain = uncertainManualActions(plan.records);
     const remaining = plan.records.flatMap(r => r.actions.filter(a => a.status !== 'done' && a.status !== 'skipped'));
     const hasFollow = remaining.some(a => a.type === 'follow');
+    const hasLike = remaining.some(a => a.type === 'like');
     const needsAIReply = w.actions.some(a => a.type === 'reply' && a.mode !== 'text')
       && remaining.some(a => a.type === 'reply' && !a.replyText);
     const message = plan.records.length
-      ? `按本轮原执行账号（${[...new Set(plan.records.map(r => r.accountName || accountName(r.accountId || w.accountId)))].join('、')}）继续 ${plan.records.length} 条失败或未执行记录，跳过已完成动作。${hasFollow ? '失败的关注会先核对当前关系；未关注才重新发送。' : ''}${hasFollow || needsAIReply ? '尚未生成的回复或新关注画像可能调用 AI。' : ''}`
+      ? `按本轮原执行账号（${[...new Set(plan.records.map(r => r.accountName || accountName(r.accountId || w.accountId)))].join('、')}）继续 ${plan.records.length} 条失败或未执行记录，跳过已完成动作。${hasFollow ? '失败的关注会先核对当前关系；未关注才重新发送。' : ''}${hasLike ? '点赞会先核对当前状态，已赞不再发送；沿用本轮随机选择。' : ''}${hasFollow || needsAIReply ? '尚未生成的回复或新关注画像可能调用 AI。' : ''}`
       : plan.analysisComplete ? '本轮动作已完成，将恢复完成状态和监听进度。' : workflowEffect(w);
-    if (!await confirmOperation({ title: uncertain.length ? '核对未发送后重试' : '确认重试', message: [plan.run ? `继续原轮次：已扫描 ${plan.run.scanned} 条，AI 命中 ${plan.run.aiMatched} 条，已完成 ${plan.run.completed} 条。统计继续累计。` : '', message,
+    if (!await confirmOperation({ title: uncertain.length ? '核对未发送后重试' : '确认重试', message: [plan.run ? `继续原轮次：${workflowRunCounts(plan.run)}。统计继续累计。` : '', message,
       uncertain.length ? `以下操作结果不确定：\n${uncertain.join('\n')}\n请先在 X 或通知端核对未发送。确认后将重新发送这些未确认动作；如果已经发送，请取消。` : '',
       plan.restoreEnabled ? '全部重试成功后恢复启用，继续按原间隔运行。' : '成功后清除失败状态，保持当前启用设置。',
     ].filter(Boolean).join('\n\n') })) return;
@@ -366,7 +387,18 @@ async function retry(w: Workflow) {
   finally { busy.value = false; }
 }
 function workflowEffect(w: WorkflowInput) {
-  return `使用「${accountName(w.accountId)}」抓取${w.source === 'home' ? '首页 Post' : ` @${w.usernames[0]} 的 Post`}，调用 AI 判断命中后执行：${w.actions.map(a => labels[a.type]).join(' → ') || '无动作'}。是否继续？`;
+  return workflowEffectDescription(w, accountName(w.accountId));
+}
+function operationKey(w: WorkflowInput) {
+  const accounts = settings.value?.accounts.filter(a => w.accountId === RANDOM_WORKFLOW_ACCOUNT || a.id === w.accountId)
+    .map(a => [a.id, a.actorId, a.status, a.cookieConfigured]) ?? [];
+  return JSON.stringify([workflowConfiguration(w), w.name, w.enabled, w.intervalMinutes, accounts]);
+}
+function currentOperation(id: string, key: string): boolean {
+  const current = workflows.value.find(w => w.id === id);
+  if (current && operationKey(current) === key) return true;
+  error.value = '编排或执行账号已变化，请重新确认操作。';
+  return false;
 }
 async function load() {
   loading.value = true;
@@ -393,7 +425,9 @@ function edit(w?: Workflow) {
         name: "",
         accountId: RANDOM_WORKFLOW_ACCOUNT,
         source: "user",
+        maxPages: workflowPageLimit({ source: 'user' }),
         usernames: [],
+        aiFilterEnabled: true,
         condition: "",
         intervalMinutes: 15,
         enabled: false,
@@ -403,7 +437,16 @@ function edit(w?: Workflow) {
     ? { type: 'reply', mode: 'skill', elements: renderPrompt(settings.value?.interactionPrompts.find(p => p.id === action.promptId)?.prompt ?? '', { input: action.input, reply: '{reply}', targetLanguage: '{{_tl_}}' }) }
     : action.type === 'reply' && action.mode === 'skill' ? { type: 'reply', mode: 'skill', elements: replyElements(action) } : action);
   usernames.value = w?.usernames[0] ? '@' + w.usernames[0] : '';
+  draft.value!.aiFilterEnabled = draft.value!.aiFilterEnabled !== false;
+  draft.value!.maxPages = workflowPageLimit(draft.value!);
+  if (draft.value!.source === 'own_replies') draft.value!.ownPostLimit ??= 5;
   error.value = "";
+}
+function sourceChanged() {
+  if (!draft.value) return;
+  draft.value.maxPages = workflowPageLimit({ source: draft.value.source });
+  if (draft.value.source !== 'user' && draft.value.accountId === RANDOM_WORKFLOW_ACCOUNT) draft.value.accountId = '';
+  if (draft.value.source === 'own_replies') draft.value.ownPostLimit ??= 5;
 }
 async function perform(work: () => Promise<void>) {
   busy.value = true;
@@ -418,22 +461,34 @@ async function perform(work: () => Promise<void>) {
 }
 function input(): WorkflowInput {
   const d = draft.value!;
+  const { ownPostLimit, ...base } = d;
   return {
-    ...d,
+    ...base,
+    ...(d.source === 'own_replies' ? { ownPostLimit: ownPostLimit ?? 5 } : {}),
     usernames:
-      d.source === "home"
-        ? []
-        : [usernames.value.trim().replace(/^@/, '')],
+      d.source === "user"
+        ? [usernames.value.trim().replace(/^@/, '')]
+        : [],
   };
 }
 async function save() {
   if (!draft.value || busy.value) return;
-  if (draft.value.enabled && !await confirmOperation({title: '确认保存并启用编排', message: `保存后将按计划运行。\n${workflowEffect(input())}`})) return;
+  const original = draft.value, submitted = input(), key = operationKey(submitted);
+  if (submitted.source !== 'user' && (!submitted.accountId || submitted.accountId === RANDOM_WORKFLOW_ACCOUNT)) {
+    error.value = '此监听来源需要指定执行账号。';
+    return;
+  }
+  if (typeof submitted.maxPages !== 'number' || !Number.isInteger(submitted.maxPages) || submitted.maxPages < 1 || submitted.maxPages > MAX_WORKFLOW_PAGES) {
+    error.value = `每轮最多抓取页数须为 1–${MAX_WORKFLOW_PAGES} 的整数。`;
+    return;
+  }
+  if (submitted.enabled && !await confirmOperation({title: '确认保存并启用编排', message: `保存后将按计划运行。\n${workflowEffect(submitted)}`})) return;
+  if (busy.value || disposed || draft.value !== original) return;
+  if (operationKey(input()) !== key) { error.value = '编排或执行账号已变化，请重新确认保存。'; return; }
   await perform(async () => {
-    const d = draft.value!;
     await requestLocalService(
-      d.id ? `/api/workflows/${d.id}` : "/api/workflows",
-      { method: d.id ? "PUT" : "POST", body: input() }
+      original.id ? `/api/workflows/${original.id}` : "/api/workflows",
+      { method: original.id ? "PUT" : "POST", body: submitted }
     );
     draft.value = null;
     await load();
@@ -441,7 +496,10 @@ async function save() {
   });
 }
 async function toggle(w: Workflow, enabled: boolean) {
-  if (busy.value || (enabled && !await confirmOperation({title: '确认启用编排', message: `启用后将按计划运行。\n${workflowEffect(w)}`}))) return;
+  if (busy.value) return;
+  const key = operationKey(w);
+  if (enabled && !await confirmOperation({title: '确认启用编排', message: `启用后将按计划运行。\n${workflowEffect(w)}`})) return;
+  if (busy.value || disposed || !currentOperation(w.id, key)) return;
   await perform(async () => {
     await requestLocalService(`/api/workflows/${w.id}`, {
       method: "PUT",
@@ -454,6 +512,8 @@ function addAction(type: WorkflowAction['type']) {
   draft.value?.actions.push(
     type === "follow"
       ? { type: "follow" }
+      : type === 'like'
+      ? { type: 'like', probability: 100 }
       : type === "notify"
       ? { type: "notify", content: "" }
       : { type: "reply", mode: "skill", elements: "" }
@@ -523,8 +583,10 @@ async function inspect(w: Workflow) {
 }
 </script>
 <style scoped>
+.workflow-table{min-width:760px}
+.workflow-table td:first-child{min-width:260px}
 .settings-page .workflow-basics{grid-template-columns:repeat(3,minmax(0,1fr))}
-.action-additions{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+.action-additions{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
 .action-additions :deep(.action-button){width:100%}
 @media(max-width:700px){.settings-page .workflow-basics{grid-template-columns:1fr}.action-additions{gap:6px}}
 .action-editor {

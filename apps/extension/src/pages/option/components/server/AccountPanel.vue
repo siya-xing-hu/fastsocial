@@ -102,7 +102,7 @@
           <div class="profile-heading"><strong>每日请求额度</strong><span class="muted">北京时间 00:00 重置</span></div>
           <div class="form-grid">
             <label v-for="action in ACCOUNT_REQUEST_ACTIONS" :key="action" class="field">
-              <span class="quota-heading"><span>{{ ACCOUNT_REQUEST_LABELS[action] }}</span><small class="muted">{{ usage ? `今日已用 ${usage.used[action]}` : usageError ? '用量不可用' : id ? '用量读取中…' : '今日已用 0' }}</small></span>
+              <span class="quota-heading"><span>{{ ACCOUNT_REQUEST_LABELS[action] }}</span><small class="muted">{{ usage ? `今日已用 ${usage.used[action] ?? 0}` : usageError ? '用量不可用' : id ? '用量读取中…' : '今日已用 0' }}</small></span>
               <input v-model.number="dailyLimits[action]" class="input" type="number" min="0" max="100000" step="1" />
             </label>
           </div>
@@ -149,7 +149,7 @@ function edit(a?: ManagedAccount) {
   id.value = a?.id ?? "";
   cookie.value = "";
   profile.value = a?.profile ? { ...a.profile } : { primaryLanguage: a?.assistant?.language || 'zh-CN', description: a?.assistant?.voice || '' };
-  dailyLimits.value = { ...(a?.dailyLimits ?? DEFAULT_ACCOUNT_DAILY_LIMITS) };
+  dailyLimits.value = { ...DEFAULT_ACCOUNT_DAILY_LIMITS, ...a?.dailyLimits };
   usage.value = null; usageError.value = '';
   if (a) void loadUsage(a.id);
   draft.value = {

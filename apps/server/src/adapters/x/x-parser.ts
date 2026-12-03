@@ -81,6 +81,10 @@ function mapTweet(tweet: JsonObject): SocialPost | null {
       ? { quotedText: extractText(quote, asObject(quote.legacy)) ?? undefined }
       : {}),
     ...(reply ? { replyToId: asString(legacy?.in_reply_to_status_id_str) } : {}),
+    ...(asString(userResult?.rest_id) ? { authorId: asString(userResult?.rest_id) } : {}),
+    ...(asString(legacy?.in_reply_to_user_id_str) ? { replyToUserId: asString(legacy?.in_reply_to_user_id_str) } : {}),
+    ...(asString(legacy?.conversation_id_str) ? { conversationId: asString(legacy?.conversation_id_str) } : {}),
+    ...(typeof legacy?.favorited === 'boolean' ? { liked: legacy.favorited } : {}),
     ...(quote?.rest_id ? { quotedPostId: asString(quote.rest_id) } : {}),
     type: repost ? "repost" : reply ? "reply" : "post",
   };

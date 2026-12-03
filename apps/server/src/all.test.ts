@@ -35,3 +35,7 @@ import './assistant/assistant.test.ts';
 import './assistant/skills-v2.test.ts';
 import './assistant/skill-storage.test.ts';
 import './assistant/post-templates.test.ts';
+
+import './adapters/x/interaction-client.test.ts';
+import './workflows/interaction-source.test.ts';
+import './workflows/like-workflow.test.ts';

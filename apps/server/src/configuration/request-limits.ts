@@ -14,7 +14,8 @@ export class AccountRequestLimitError extends Error {
 }
 export function validateDailyLimits(value: unknown): AccountDailyLimits {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new ValidationError('每日额度格式无效');
-  const input: Record<string, unknown> = { unfollow: DEFAULT_ACCOUNT_DAILY_LIMITS.unfollow, ...value as Record<string, unknown> };
+  const input: Record<string, unknown> = { unfollow: DEFAULT_ACCOUNT_DAILY_LIMITS.unfollow,
+    notifications: DEFAULT_ACCOUNT_DAILY_LIMITS.notifications, like: DEFAULT_ACCOUNT_DAILY_LIMITS.like, ...value as Record<string, unknown> };
   if (Object.keys(input).some(key => !ACCOUNT_REQUEST_ACTIONS.includes(key as AccountRequestAction))
     || ACCOUNT_REQUEST_ACTIONS.some(key => !Number.isSafeInteger(input[key]) || Number(input[key]) < 0 || Number(input[key]) > 100000))
     throw new ValidationError('每项每日额度必须为 0–100000 的整数；0 表示禁止该类请求');

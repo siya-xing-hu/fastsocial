@@ -116,11 +116,13 @@ test('automatic follow skips existing relations and manual opt-outs across resta
     try {
       const skipped = await service.follow(f.x.identity(f.a.id), '9', 'target');
       assert.equal(skipped.created, false); assert.match(skipped.skipReason!, /已取消关注/);
+      assert.equal(skipped.skipScope, 'record');
       assert.equal(reads, 0); assert.deepEqual(f.calls, []);
       const [first, second] = await Promise.all([
         service.follow(f.x.identity(f.b.id), '9', 'target'), service.follow(f.x.identity(f.b.id), '9', 'target'),
       ]);
       assert.equal(first.created, true); assert.equal(second.created, false);
+      assert.equal(second.skipScope, 'follow');
       assert.deepEqual(f.calls, ['follow:2']);
       // Only an explicit manual add can override the opt-out.
       await service.add(f.a.id, 'target');
@@ -135,6 +137,7 @@ test('a fresh Profile catches an untracked existing follow without a write or po
   try {
     const result = await f.service.follow(f.x.identity(f.a.id), '9', 'target');
     assert.equal(result.created, false); assert.equal(result.following, true);
+    assert.equal(result.skipScope, 'follow');
     assert.deepEqual(f.calls, []); assert.deepEqual(f.service.list(f.a.id), []);
   } finally { await f.service.stop(); f.db.close(); }
 });

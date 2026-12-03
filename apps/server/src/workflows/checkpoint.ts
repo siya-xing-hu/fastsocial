@@ -1,4 +1,4 @@
-import type { WorkflowRun } from '@fast-social/contracts';
+import type { Workflow, WorkflowRun } from '@fast-social/contracts';
 import type { UserWorkflowBatch } from '../monitor/monitor-runner.ts';
 import type { WorkflowProgressSnapshot } from './progress.ts';
 
@@ -11,4 +11,5 @@ export interface WorkflowCheckpoint {
   recordIds: string[];
   progress?: WorkflowProgressSnapshot;
   userBatch?: UserWorkflowBatch;
+  interactionScan?: Workflow['interactionScan'];
 }

@@ -1,10 +1,11 @@
 import type { SettingsRepository } from '../repositories/settings-repository.ts';
 import { X_FEATURES, X_OPERATIONS, X_WEB_BEARER_TOKEN, X_WEB_USER_AGENT } from '../adapters/x/x-operations.ts';
 import { parseXTimeline, parseXAccount } from '../adapters/x/x-parser.ts';
-import type { OutreachAdapter, OutreachIdentity, OutreachPost, OutreachRelationship } from './types.ts';
-import type { AccountRequestAction, XProfileRelationship } from '@fast-social/contracts';
+import type { OutreachAdapter, OutreachIdentity, OutreachPost, OutreachRelationship, OutreachPage } from './types.ts';
+import type { AccountRequestAction, SocialPost, XProfileRelationship } from '@fast-social/contracts';
 import type { XRequestQueue } from '../adapters/x/request-queue.ts';
 import { assertCurrentXCookie } from '../adapters/x/x-client.ts';
+import { parseNotificationsPage, parseRepliesPage, parseLikeState, parseOwnPosts, parseTimelineCursor } from '../adapters/x/interaction-parser.ts';
 
 // Reply/user operations use X's main.60bedca26c9a9faaa.js. HomeTimeline is a
 // POST read; seed from fa0311/twitter_api_safe_relay_skills requests.ndjson.
@@ -13,6 +14,10 @@ export const OUTREACH_OPERATIONS = {
   home: X_OPERATIONS.homeTimeline,
   reply: { name: 'CreateTweet', id: process.env.X_CREATE_TWEET_OPERATION_ID ?? 'GYdIGqVWfZNho79bQ2XDoA' },
   user: { name: 'UserByRestId', id: process.env.X_USER_BY_REST_ID_OPERATION_ID ?? 'IdmRdjYxIGI39Hdwkwo5cQ' },
+  // Verified against the web client on 2026-12-02; these are not developer API endpoints.
+  notifications: { name: 'NotificationsTimeline', id: process.env.X_NOTIFICATIONS_OPERATION_ID ?? 'XANkUc-HLIcCl8q85rGC2A' },
+  detail: { name: 'TweetDetail', id: process.env.X_TWEET_DETAIL_OPERATION_ID ?? 'dQDdKtt882nl-Km98FJGSQ' },
+  like: { name: 'FavoriteTweet', id: process.env.X_FAVORITE_TWEET_OPERATION_ID ?? 'lI07N6Otwv1PhnEgXILM7A' },
 };
 type ObjectValue = Record<string, any>;
 const object = (value: unknown): ObjectValue => value && typeof value === 'object' && !Array.isArray(value) ? value as ObjectValue : {};
@@ -33,10 +38,15 @@ export function cookieActorId(cookie: string): string {
   throw new Error('互关功能需要含 twid 的完整 X Cookie，以固定执行账号；请更新连接配置');
 }
 
-export function parseHomePosts(payload: unknown): OutreachPost[] {
+function homeInstructions(payload: unknown): unknown[] {
   const home = object(object(object(payload).data).home);
   const instructions = object(home.home_timeline_urt ?? home.home_timeline).instructions;
   if (!Array.isArray(instructions)) throw new Error('X 首页响应结构已变化，无法读取帖子');
+  return instructions;
+}
+
+export function parseHomePosts(payload: unknown, limit = 20): OutreachPost[] {
+  const instructions = homeInstructions(payload);
   const results: OutreachPost[] = [];
   const seen = new Set<string>();
   const append = (content: unknown) => {
@@ -57,7 +67,8 @@ export function parseHomePosts(payload: unknown): OutreachPost[] {
     results.push({ post, userId: id, name: typeof name === 'string' ? name : post.author,
       following: bool(relationship.following ?? legacy.following), followedBy: bool(relationship.followed_by ?? legacy.followed_by) });
   };
-  for (const instruction of instructions) {
+  for (const raw of instructions) {
+    const instruction = object(raw);
     if (instruction.type === 'TimelinePinEntry') continue;
     const entries = instruction.entries ?? (instruction.entry ? [instruction.entry] : []);
     if (!Array.isArray(entries)) continue;
@@ -68,7 +79,12 @@ export function parseHomePosts(payload: unknown): OutreachPost[] {
       if (Array.isArray(content.items)) for (const moduleItem of content.items) append(object(object(moduleItem).item).itemContent);
     }
   }
-  return results.slice(0, 20);
+  return results.slice(0, limit);
+}
+
+export function parseHomePage(payload: unknown): OutreachPage {
+  const nextCursor = parseTimelineCursor(homeInstructions(payload));
+  return { items: parseHomePosts(payload, Infinity), nextCursor };
 }
 
 export function parseRelationship(payload: unknown, userId: string): OutreachRelationship {
@@ -107,6 +123,46 @@ export class OutreachXClient implements OutreachAdapter {
     return parseHomePosts(await this.graphql(identity, OUTREACH_OPERATIONS.home, {
       count: 20, includePromotedContent: false, withCommunity: true, seenTweetIds: seenPostIds.slice(0, 20),
     }, true));
+  }
+  async homePage(identity: OutreachIdentity, cursor?: string): Promise<OutreachPage> {
+    return parseHomePage(await this.graphql(identity, OUTREACH_OPERATIONS.home, {
+      count: 20, includePromotedContent: false, withCommunity: true, seenTweetIds: [], ...(cursor ? { cursor } : {}),
+    }, true));
+  }
+  async notificationsPage(identity: OutreachIdentity, cursor?: string): Promise<OutreachPage> {
+    return parseNotificationsPage(await this.graphql(identity, OUTREACH_OPERATIONS.notifications,
+      { timeline_type: 'All', count: 20, ...(cursor ? { cursor } : {}) }, false, {}, 'https://x.com/notifications'), identity.actorId);
+  }
+  async ownPosts(identity: OutreachIdentity): Promise<SocialPost[]> {
+    return parseOwnPosts(await this.graphql(identity, X_OPERATIONS.userTweets, {
+      userId: identity.actorId, count: 20, includePromotedContent: false, withQuickPromoteEligibilityTweetFields: false,
+      withCommunity: true, withVoice: true,
+    }, false, X_OPERATIONS.userTweets.fieldToggles), identity.actorId);
+  }
+  private detail(identity: OutreachIdentity, postId: string, cursor?: string): Promise<unknown> {
+    if (!validId(postId)) throw new Error('帖子 ID 无效');
+    return this.graphql(identity, OUTREACH_OPERATIONS.detail, {
+      focalTweetId: postId, with_rux_injections: false, rankingMode: 'Relevance', includePromotedContent: false,
+      withCommunity: true, withQuickPromoteEligibilityTweetFields: true, withBirdwatchNotes: true, withVoice: true,
+      ...(cursor ? { cursor } : {}),
+    }, false, { withPayments: false, withDmBlocks: false, withArticleRichContentState: true,
+      withArticlePlainText: false, withArticleSummaryText: true, withArticleVoiceOver: true,
+      withGrokAnalyze: false, withDisallowedReplyControls: false }, `https://x.com/i/status/${postId}`);
+  }
+  async repliesPage(identity: OutreachIdentity, postId: string, cursor?: string): Promise<OutreachPage> {
+    return parseRepliesPage(await this.detail(identity, postId, cursor), identity.actorId, postId);
+  }
+  async likeState(identity: OutreachIdentity, postId: string): Promise<boolean> {
+    return parseLikeState(await this.detail(identity, postId), postId);
+  }
+  async like(identity: OutreachIdentity, postId: string): Promise<void> {
+    if (!validId(postId)) throw new Error('帖子 ID 无效');
+    const operation = OUTREACH_OPERATIONS.like;
+    const payload = await this.request(identity, `https://x.com/i/api/graphql/${operation.id}/${operation.name}`, 'like', {
+      method: 'POST', contentType: 'application/json', referer: `https://x.com/i/status/${postId}`,
+      body: JSON.stringify({ variables: { tweet_id: postId }, queryId: operation.id }),
+    });
+    if (object(object(payload).data).favorite_tweet !== 'Done') throw new Error('X 未确认点赞结果，请先核对目标帖子，勿重复发送');
   }
   async follow(identity: OutreachIdentity, userId: string, username?: string): Promise<{ following: boolean; followedBy: boolean | null }> {
     const value = object(await this.request(identity, 'https://x.com/i/api/1.1/friendships/create.json', 'follow', {
@@ -175,8 +231,13 @@ export class OutreachXClient implements OutreachAdapter {
   }
   private graphql(identity: OutreachIdentity, operation: { id: string; name: string }, variables: Record<string, unknown>, post = false, fieldToggles: Record<string, boolean> = {}, referer = 'https://x.com/home'): Promise<unknown> {
     const url = `https://x.com/i/api/graphql/${operation.id}/${operation.name}`;
-    const parameters = { variables, features: X_FEATURES, fieldToggles };
-    const action = operation.name === OUTREACH_OPERATIONS.home.name ? 'home' : operation.name === OUTREACH_OPERATIONS.reply.name ? 'reply' : 'profile';
+    const interaction = operation.name === OUTREACH_OPERATIONS.notifications.name || operation.name === OUTREACH_OPERATIONS.detail.name;
+    const parameters = { variables, features: interaction ? { ...X_FEATURES,
+      x_elections_post_context_enabled: true, responsive_web_made_on_x_label_enabled: false } : X_FEATURES, fieldToggles };
+    const action: AccountRequestAction = operation.name === OUTREACH_OPERATIONS.home.name ? 'home'
+      : operation.name === OUTREACH_OPERATIONS.reply.name ? 'reply'
+      : operation.name === OUTREACH_OPERATIONS.notifications.name ? 'notifications'
+      : [OUTREACH_OPERATIONS.detail.name, X_OPERATIONS.userTweets.name].includes(operation.name) ? 'posts' : 'profile';
     return post
       ? this.request(identity, url, action, { method: 'POST', contentType: 'application/json', body: JSON.stringify({ ...parameters, queryId: operation.id }) })
       : this.request(identity, `${url}?${new URLSearchParams(Object.entries(parameters).map(([key, value]) => [key, JSON.stringify(value)]))}`, action, { referer });
@@ -184,7 +245,8 @@ export class OutreachXClient implements OutreachAdapter {
   private async request(identity: OutreachIdentity, url: string, action: AccountRequestAction, options: { method?: string; body?: string; contentType?: string; referer?: string } = {}): Promise<unknown> {
     const cookie = this.cookie(identity.cookieId);
     if (cookieActorId(cookie) !== identity.actorId) throw new Error('Cookie 对应账号已改变，请重新保存互关配置');
-    return this.requests.request(async () => {
+    const kind = ['follow', 'unfollow', 'reply', 'like'].includes(action) ? 'write' : 'read';
+    return this.requests.request(kind, async () => {
       const response = await this.fetchImpl(url, {
         method: options.method ?? 'GET', body: options.body, redirect: 'error', signal: AbortSignal.timeout(20_000),
         headers: {
@@ -203,7 +265,8 @@ export class OutreachXClient implements OutreachAdapter {
       try { payload = JSON.parse(body); } catch {
         if (response.status === 401) this.settings.updateXCookieStatus(identity.cookieId, cookie, 'invalid', '互关请求认证失败');
         if (response.status === 403) {
-          const operation = action === 'profile' ? '关注关系查询' : action === 'home' ? '首页读取' : action === 'reply' ? '回复请求' : '关注请求';
+          const operation = action === 'profile' ? '关注关系查询' : action === 'home' ? '首页读取' : action === 'reply' ? '回复请求'
+            : action === 'notifications' ? '通知读取' : action === 'like' ? '点赞请求' : action === 'posts' ? '帖子读取' : '关注请求';
           const cloudflare = /cloudflare/i.test(response.headers.get('server') ?? '') || /<title>[^<]*Cloudflare/i.test(body);
           throw new OutreachXError(cloudflare
             ? `X 的 Cloudflare 防护拒绝了${operation}（HTTP 403），未返回接口结果；请在浏览器检查 X 访问状态`
@@ -221,7 +284,7 @@ export class OutreachXClient implements OutreachAdapter {
       // a successful write nor evidence of an invalid Cookie or request parameter.
       if (codes.includes(226)) {
         const operation = { home: '首页读取', profile: 'Profile / 关系查询', posts: '帖子读取',
-          follow: '关注请求', unfollow: '取消关注请求', reply: '回复请求' }[action];
+          follow: '关注请求', unfollow: '取消关注请求', reply: '回复请求', notifications: '通知读取', like: '点赞请求' }[action];
         throw new OutreachXError(`X 拒绝了${operation}（代码 226，HTTP ${response.status}）：被判定为可能的自动化或垃圾内容；请在 X 检查账号状态，勿连续重试`, cooldown);
       }
       if (!response.ok || (Array.isArray(errors) && errors.length > 0)) {

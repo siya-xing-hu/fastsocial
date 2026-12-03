@@ -32,8 +32,8 @@ test('manual relation checks bypass waiting tasks and return quota errors before
   const following = new FollowingRepository(db);
   const entry = following.save({ ...following.create('1', { id: '9', username: 'target', name: 'Target', bio: '', fetchedAt: '' }, 'manual'),
     summaryStatus: 'done', summary: '保留画像' });
-  await withQueuedXRequests(() => queue.request(async () => {}));
-  const task = withQueuedXRequests(() => queue.request(async () => {}));
+  await withQueuedXRequests(() => queue.request('write', async () => {}));
+  const task = withQueuedXRequests(() => queue.request('write', async () => {}));
   try {
     await waiting.promise;
     const path = `/api/accounts/${account.id}/following/${entry.id}`;
@@ -102,7 +102,7 @@ test('invalid daily limits cannot silently become unlimited or zero', () => {
 });
 test('both X clients share home quotas; profiles, timeline pages, follows and replies count at the request boundary', async () => {
   const db = openDatabase(':memory:'), settings = new SettingsRepository(db);
-  const account = settings.configuration.saveAccount({ ...input, dailyLimits: { home: 1, profile: 2, posts: 2, follow: 1, unfollow: 1, reply: 1 } });
+  const account = settings.configuration.saveAccount({ ...input, dailyLimits: { ...DEFAULT_ACCOUNT_DAILY_LIMITS, home: 1, profile: 2, posts: 2, follow: 1, unfollow: 1, reply: 1 } });
   const requests: string[] = [];
   const timeline = JSON.parse(readFileSync(new URL('../adapters/x/__fixtures__/user-timeline.json', import.meta.url), 'utf8'));
   const fetchMock: typeof fetch = async url => {
@@ -123,7 +123,7 @@ test('both X clients share home quotas; profiles, timeline pages, follows and re
     await actions.follow(identity, '42'); await assert.rejects(actions.follow(identity, '43'), AccountRequestLimitError);
     await actions.reply(identity, '200', 'hello'); await assert.rejects(actions.reply(identity, '201', 'hello'), AccountRequestLimitError);
     assert.equal(requests.length, 6);
-    assert.deepEqual(settings.configuration.requestLimits.view(account.id).used, { home: 1, profile: 1, posts: 2, follow: 1, unfollow: 0, reply: 1 });
+    assert.deepEqual(settings.configuration.requestLimits.view(account.id).used, { home: 1, profile: 1, posts: 2, notifications: 0, follow: 1, unfollow: 0, reply: 1, like: 0 });
   } finally { db.close(); }
 });
 test('failed requests consume quota and a limit rejection never retries with a different account', async () => {

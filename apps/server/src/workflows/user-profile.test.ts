@@ -77,22 +77,22 @@ test('single-user runs never generate portraits and replies use only the manuall
   try {
     await h.service.run(h.w.id);
     assert.deepEqual(h.sent, ['1', '2']); assert.deepEqual(h.calls[0]!.rules[0]!.postIds, ['1', '2']); h.sent.length = 0;
-    assert.equal(h.repo.get(h.w.id)?.lastSeenPostId, '2'); assert.equal(h.accounts.profile('target-id'), null);
+    assert.equal(h.repo.get(h.w.id)?.lastSeenPostId, null); assert.equal(h.accounts.profile('target-id'), null);
     assert.equal(h.calls.length, 1); assert.ok(h.calls.every(c => c.rules.length > 0));
     await h.service.rebuildProfile(h.w.id);
     const saved = h.accounts.profile('target-id');
     h.repo.save({ ...h.w, actions: [{ type: 'reply', mode: 'skill', elements: '' }, { type: 'notify', content: '' }] }, h.w.id);
     h.state.posts.push(post('3')); h.state.bio = 'A changed Profile'; await h.service.run(h.w.id);
     assert.equal(h.calls[2]!.memory.recent?.text, '最近讨论 2'); assert.equal(h.calls[2]!.includeBio, true);
-    assert.deepEqual(h.sent, ['reply:3', '3']); assert.deepEqual(h.replyProfiles, ['最近讨论 2']);
-    assert.deepEqual(h.accounts.profile('target-id'), saved); assert.equal(h.repo.get(h.w.id)?.lastSeenPostId, '3');
+    assert.deepEqual(h.sent, ['reply:1', 'reply:2', 'reply:3', '3']); assert.deepEqual(h.replyProfiles, ['最近讨论 2', '最近讨论 2', '最近讨论 2']);
+    assert.deepEqual(h.accounts.profile('target-id'), saved); assert.equal(h.repo.get(h.w.id)?.lastSeenPostId, null);
     assert.ok(h.cookies.every(cookie => cookie === h.actor.id));
-    await h.service.run(h.w.id); assert.deepEqual(h.sent, ['reply:3', '3']); assert.equal(h.calls.length, 3);
+    await h.service.run(h.w.id); assert.deepEqual(h.sent, ['reply:1', 'reply:2', 'reply:3', '3']); assert.equal(h.calls.length, 4);
     const view = h.service.profile(h.w.id); assert.deepEqual(view.evidence.map(p => p.id), ['1', '2']);
   } finally { await h.service.stop(); h.db.close(); }
 });
 
-test('single-user round resumes saved decisions and commits its original Post boundary only after the entire queue succeeds', async () => {
+test('single-user retry resumes saved decisions without refetching, while the next new round reads latest content', async () => {
   const h = harness(); let service = h.service;
   try {
     h.state.posts.push(post('3')); h.state.notifyFailure = '2';
@@ -110,16 +110,16 @@ test('single-user round resumes saved decisions and commits its original Post bo
     await service.run(h.w.id);
     assert.deepEqual(h.sent, ['1', '2', '3']);
     assert.deepEqual([h.pages.length, h.calls.length], [pages, ai]);
-    assert.equal(h.repo.get(h.w.id)?.lastSeenPostId, '3');
+    assert.equal(h.repo.get(h.w.id)?.lastSeenPostId, null);
     assert.equal(h.accounts.status(h.w.id)?.phase, 'done'); assert.equal(h.accounts.status(h.w.id)?.error, null);
     assert.deepEqual([service.runs()[0]?.id, service.runs()[0]?.scanned, service.runs()[0]?.aiMatched, service.runs()[0]?.completed], [original.id, 3, 3, 3]);
     assert.equal(h.accounts.profile('target-id'), null);
     await service.run(h.w.id);
     assert.deepEqual(h.sent, ['1', '2', '3', '4']);
-    assert.equal(h.repo.get(h.w.id)?.lastSeenPostId, '4');
+    assert.equal(h.repo.get(h.w.id)?.lastSeenPostId, null);
   } finally { await service.stop(); h.db.close(); }
 });
-test('sparse AI hits mark the entire valid batch processed, while malformed output leaves it pending', async () => {
+test('sparse AI results can be judged again next round while successful notifications are not repeated', async () => {
   for (const output of ['{"matches":[]}', 'one-hit', '{"matches":[']) {
     let calls = 0;
     const h = harness(new BatchMatcher({ async complete(_provider: unknown, messages: { content: string }[]) {
@@ -137,8 +137,8 @@ test('sparse AI hits mark the entire valid batch processed, while malformed outp
       } else {
         assert.equal(run.status, 'done'); assert.equal(run.checked, 2); assert.equal(run.scanned, 2);
         assert.equal(run.aiMatched, output === 'one-hit' ? 1 : 0); assert.deepEqual(h.sent, output === 'one-hit' ? ['2'] : []);
-        assert.ok(h.repo.seen(h.w.id, '1')); assert.ok(h.repo.seen(h.w.id, '2'));
-        await h.service.run(h.w.id); assert.equal(calls, 1);
+        await h.service.run(h.w.id); assert.equal(calls, 2);
+        assert.deepEqual(h.sent, output === 'one-hit' ? ['2'] : []);
       }
       assert.equal(h.accounts.profile('target-id'), null);
     } finally { await h.service.stop(); h.db.close(); }
@@ -153,7 +153,7 @@ test('preview uses the profile but does not save learning, advance the cursor or
     await h.service.run(h.w.id); await h.service.rebuildProfile(h.w.id); h.sent.length = 0;
     const before = h.accounts.profile('target-id'); h.state.posts.push(post('3'));
     await h.service.preview(h.repo.get(h.w.id)!);
-    assert.deepEqual(h.accounts.profile('target-id'), before); assert.equal(h.repo.get(h.w.id)?.lastSeenPostId, '2'); assert.deepEqual(h.sent, []);
+    assert.deepEqual(h.accounts.profile('target-id'), before); assert.equal(h.repo.get(h.w.id)?.lastSeenPostId, null); assert.deepEqual(h.sent, []);
   } finally { await h.service.stop(); h.db.close(); }
 });
 test('truncated AI results keep profile and cursor intact and retry the pending posts on the next run', async () => {
@@ -161,9 +161,9 @@ test('truncated AI results keep profile and cursor intact and retry the pending 
   try {
     await h.service.run(h.w.id); await h.service.rebuildProfile(h.w.id); h.sent.length = 0; const before = h.accounts.profile('target-id');
     h.state.posts.push(post('3')); h.state.fail = true; await h.service.run(h.w.id);
-    assert.deepEqual(h.accounts.profile('target-id'), before); assert.equal(h.repo.get(h.w.id)?.lastSeenPostId, '2');
+    assert.deepEqual(h.accounts.profile('target-id'), before); assert.equal(h.repo.get(h.w.id)?.lastSeenPostId, null);
     assert.equal(h.repo.get(h.w.id)?.enabled, true); assert.deepEqual(h.sent, []);
-    h.state.fail = false; await h.service.run(h.w.id); assert.deepEqual(h.sent, ['3']); assert.equal(h.repo.get(h.w.id)?.lastSeenPostId, '3');
+    h.state.fail = false; await h.service.run(h.w.id); assert.deepEqual(h.sent, ['3']); assert.equal(h.repo.get(h.w.id)?.lastSeenPostId, null);
   } finally { await h.service.stop(); h.db.close(); }
 });
 test('an empty first timeline does not turn the first later post into another historical baseline', async () => {
@@ -171,109 +171,148 @@ test('an empty first timeline does not turn the first later post into another hi
   try { h.state.posts = []; await h.service.run(h.w.id); h.state.posts.push(post('1')); await h.service.run(h.w.id); assert.deepEqual(h.sent, ['1']); }
   finally { await h.service.stop(); h.db.close(); }
 });
-test('initial Post history is capped at five pages and the next unchanged run reads only one page', async () => {
+test('every user round reads five latest pages despite old seen IDs and never continues into older pages', async () => {
   const h = harness();
   try {
     h.repo.markSeen(h.w.id, '125');
     h.state.posts = Array.from({ length: 126 }, (_, i) => post(String(i + 1)));
     await h.service.run(h.w.id);
-    assert.equal(h.pages.length, 5); assert.equal(h.sent.length, 99);
-    assert.equal(h.pages.filter(p => p.surface === 'posts').length, 5);
-    assert.equal(h.service.runs()[0]?.status, 'done');
-    assert.ok(h.sent.includes('27')); assert.ok(!h.sent.includes('125'));
-    assert.equal(h.repo.seen(h.w.id, '26'), false); // Outside this run's cap stays unprocessed.
-    assert.ok(h.calls.every(c => c.posts.length <= 30));
+    assert.equal(h.pages.length, 5); assert.equal(h.sent.length, 100);
+    assert.ok(h.sent.includes('27')); assert.ok(h.sent.includes('125')); assert.ok(!h.sent.includes('26'));
+    assert.equal(h.repo.get(h.w.id)?.lastSeenPostId, null); assert.equal(h.repo.get(h.w.id)?.postScan, null);
     const aiCalls = h.calls.length;
-    await h.service.run(h.w.id); assert.equal(h.pages.length, 6); assert.equal(h.calls.length, aiCalls);
+    await h.service.run(h.w.id);
+    assert.equal(h.pages.length, 10); assert.equal(h.pages[5]?.cursor, undefined); assert.equal(h.calls.length, aiCalls * 2);
+    assert.equal(h.sent.length, 100, 'completed notification actions are not repeated');
     h.state.posts = [post('3'), post('200')]; await h.service.run(h.w.id);
-    assert.equal(h.sent.at(-1), '200'); assert.ok(!h.sent.includes('3'));
-    assert.equal(h.repo.get(h.w.id)?.lastSeenPostId, '200');
+    assert.deepEqual(h.sent.slice(-2), ['3', '200']);
+    assert.equal(h.repo.get(h.w.id)?.lastSeenPostId, null);
   } finally { await h.service.stop(); h.db.close(); }
 });
-test('empty and duplicate pages share the five-page budget without dropping older unseen posts', async () => {
+
+for (const maxPages of [1, 2]) test(`each user round reads ${maxPages} pages from latest and re-evaluates the returned posts`, async () => {
+  const h = harness();
+  try {
+    h.repo.save({ ...h.w, maxPages }, h.w.id);
+    h.state.posts = Array.from({ length: 61 }, (_, index) => post(String(index + 1)));
+    await h.service.run(h.w.id);
+    assert.equal(h.service.runs()[0]?.status, 'done'); assert.equal(h.pages.length, maxPages);
+    assert.equal(h.sent.length, maxPages * 20); assert.equal(h.state.profileReads, 1);
+    assert.equal(h.repo.get(h.w.id)?.lastSeenPostId, null); assert.equal(h.repo.get(h.w.id)?.postScan, null);
+    const aiCalls = h.calls.length;
+    await h.service.run(h.w.id);
+    assert.equal(h.pages.length, maxPages * 2); assert.equal(h.pages[maxPages]?.cursor, undefined);
+    assert.equal(h.calls.length, aiCalls * 2); assert.equal(h.sent.length, maxPages * 20);
+  } finally { await h.service.stop(); h.db.close(); }
+});
+
+for (const maxPages of [1, 2]) test(`user preview reads ${maxPages} latest pages without mutating old stored progress`, async () => {
+  const h = harness();
+  try {
+    const w = { ...h.w, maxPages, lastSeenPostId: '1000',
+      postScan: { cursor: '40', newestPostId: '1000', accountId: h.actor.id } };
+    h.repo.write(w); h.state.posts = Array.from({ length: 61 }, (_, index) => post(String(index + 1)));
+    const result = await h.service.preview(w);
+    assert.equal(h.pages.length, maxPages); assert.equal(h.pages[0]?.cursor, undefined);
+    assert.equal(result.length, maxPages * 20); assert.ok(result.some(item => item.post.id === '61'));
+    assert.deepEqual(h.repo.get(w.id), w); assert.deepEqual(h.sent, []);
+    assert.deepEqual(h.accounts.posts('target-id'), []); assert.equal(h.repo.seen(w.id, '61'), false);
+  } finally { await h.service.stop(); h.db.close(); }
+});
+
+for (const maxPages of [1, 2]) test(`user reads ignore old boundaries and cursors with a ${maxPages}-page cap and preserve them on failure`, async () => {
+  const h = harness();
+  try {
+    const oldScan = { cursor: '40', newestPostId: '1000', accountId: h.actor.id };
+    h.repo.write({ ...h.w, maxPages, lastSeenPostId: '1000', postScan: oldScan });
+    h.state.posts = Array.from({ length: 61 }, (_, index) => post(String(index + 1)));
+    h.state.fail = true; await h.service.run(h.w.id);
+    assert.equal(h.service.runs()[0]?.status, 'failed'); assert.equal(h.pages[0]?.cursor, undefined);
+    assert.equal(h.pages.length, maxPages); assert.deepEqual(h.sent, []);
+    assert.equal(h.repo.get(h.w.id)?.lastSeenPostId, '1000'); assert.deepEqual(h.repo.get(h.w.id)?.postScan, oldScan);
+    h.state.fail = false; await h.service.run(h.w.id);
+    assert.equal(h.pages[maxPages]?.cursor, undefined); assert.equal(h.sent.length, maxPages * 20);
+    assert.equal(h.repo.get(h.w.id)?.lastSeenPostId, null); assert.equal(h.repo.get(h.w.id)?.postScan, null);
+  } finally { await h.service.stop(); h.db.close(); }
+});
+
+test('changing the user page budget expands the latest window instead of resuming old history', async () => {
+  const h = harness();
+  try {
+    h.repo.write({ ...h.w, maxPages: 1, lastSeenPostId: '1' });
+    h.state.posts = Array.from({ length: 51 }, (_, index) => post(String(index + 1)));
+    await h.service.run(h.w.id);
+    assert.equal(h.sent.length, 20);
+    h.repo.save({ ...h.repo.get(h.w.id)!, maxPages: 2 }, h.w.id);
+    await h.service.run(h.w.id);
+    assert.deepEqual(h.pages.slice(1).map(page => page.cursor), [undefined, '20']);
+    assert.equal(h.repo.get(h.w.id)?.lastSeenPostId, null); assert.equal(h.repo.get(h.w.id)?.postScan, null);
+    assert.equal(h.sent.length, 40); assert.equal(new Set(h.sent).size, 40);
+    assert.ok(!h.sent.includes('1'));
+  } finally { await h.service.stop(); h.db.close(); }
+});
+
+test('empty and duplicate pages share the budget and historical seen IDs do not filter fetched posts', async () => {
   const h = harness();
   try {
     h.repo.markSeen(h.w.id, '100');
     h.overridePages((cursor, surface) => {
-      if (surface === 'replies') return { posts: [post('100')], nextCursor: null };
+      assert.equal(surface, 'posts');
       if (!cursor) return { posts: [post('100'), post('1')], nextCursor: 'next' };
       if (cursor === 'next') return { posts: [], nextCursor: 'empty' };
       if (cursor === 'empty') return { posts: [post('1'), post('2')], nextCursor: 'last' };
       return { posts: [post('3')], nextCursor: null };
     });
     await h.service.run(h.w.id);
-    assert.equal(h.pages.length, 4); assert.deepEqual(h.sent, ['1', '2', '3']);
-    assert.deepEqual(h.calls.flatMap(c => c.rules.flatMap(r => r.postIds)), ['1', '2', '3']);
+    assert.equal(h.pages.length, 4); assert.deepEqual(h.sent, ['1', '2', '3', '100']);
+    assert.deepEqual(h.calls.flatMap(c => c.rules.flatMap(r => r.postIds)), ['1', '2', '3', '100']);
   } finally { await h.service.stop(); h.db.close(); }
 });
-test('repeated pagination cursors fail without marking any fetched post processed', async () => {
+
+test('repeated pagination cursors fail before candidate processing or partial archive writes', async () => {
   const h = harness();
   try {
     h.overridePages((_cursor, surface) => ({ posts: surface === 'posts' ? [post('1')] : [], nextCursor: surface === 'posts' ? 'same' : null }));
     await h.service.run(h.w.id);
     assert.equal(h.service.runs()[0]?.status, 'failed'); assert.match(h.service.runs()[0]!.error!, /游标重复/);
     assert.deepEqual(h.calls, []); assert.deepEqual(h.sent, []); assert.equal(h.repo.seen(h.w.id, '1'), false);
+    assert.deepEqual(h.accounts.posts('target-id'), []);
   } finally { await h.service.stop(); h.db.close(); }
 });
-test('Post boundary stops further pages but checks every newer post on the current page and ignores replies', async () => {
-  for (const boundaryItem of ['100', '99']) {
-    const h = harness();
-    try {
-      h.repo.write({ ...h.w, lastSeenPostId: '100' });
-      h.overridePages((cursor, surface) => {
-        assert.equal(cursor, undefined); assert.equal(surface, 'posts');
-        return { posts: [post(boundaryItem), post('102'), { ...post('999'), type: 'reply' }, post('101')], nextCursor: 'must-not-read' };
-      });
-      await h.service.run(h.w.id);
-      assert.deepEqual(h.sent, ['101', '102']); assert.equal(h.pages.length, 1);
-      assert.equal(h.repo.get(h.w.id)?.lastSeenPostId, '102');
-      assert.equal(h.repo.seen(h.w.id, '999'), false);
-      assert.ok(h.calls.every(c => c.posts.every(p => p.type !== 'reply')));
-      assert.equal(h.accounts.posts('target-id').some(p => p.id === '999'), false);
-    } finally { await h.service.stop(); h.db.close(); }
-  }
+
+test('old Post boundaries do not stop paging or exclude older IDs, while Reply items stay excluded', async () => {
+  const h = harness();
+  try {
+    h.repo.write({ ...h.w, lastSeenPostId: '100' });
+    h.overridePages((cursor, surface) => {
+      assert.equal(surface, 'posts');
+      return cursor ? { posts: [post('98'), post('101')], nextCursor: null }
+        : { posts: [post('99'), post('102'), { ...post('999'), type: 'reply' }, post('101')], nextCursor: 'next' };
+    });
+    await h.service.run(h.w.id);
+    assert.deepEqual(h.sent, ['98', '99', '101', '102']); assert.equal(h.pages.length, 2);
+    assert.equal(h.repo.get(h.w.id)?.lastSeenPostId, null); assert.equal(h.repo.seen(h.w.id, '999'), false);
+    assert.ok(h.calls.every(c => c.posts.every(p => p.type !== 'reply')));
+    assert.equal(h.accounts.posts('target-id').some(p => p.id === '999'), false);
+  } finally { await h.service.stop(); h.db.close(); }
 });
-test('conversation context and reply-only or empty pages cannot falsely signal reaching the Post boundary', async () => {
+
+test('reply-only and empty pages continue by cursor without using legacy boundary anchors', async () => {
   const h = harness();
   try {
     h.repo.write({ ...h.w, lastSeenPostId: '100' });
     h.overridePages(cursor => {
       if (!cursor) return { posts: [post('1'), post('105')], boundaryPostIds: ['105'], nextCursor: 'reply-page' };
       if (cursor === 'reply-page') return { posts: [{ ...post('2'), type: 'reply' }], boundaryPostIds: [], nextCursor: 'empty' };
-      if (cursor === 'empty') return { posts: [], nextCursor: 'boundary' };
-      return { posts: [post('104'), post('100'), post('103')], boundaryPostIds: ['104', '100', '103'], nextCursor: 'unneeded' };
+      if (cursor === 'empty') return { posts: [], nextCursor: 'last' };
+      return { posts: [post('104'), post('100'), post('103')], boundaryPostIds: ['104', '100', '103'], nextCursor: null };
     });
     await h.service.run(h.w.id);
-    assert.deepEqual(h.sent, ['103', '104', '105']); assert.equal(h.pages.length, 4);
-    assert.equal(h.repo.get(h.w.id)?.lastSeenPostId, '105');
+    assert.deepEqual(h.sent, ['1', '100', '103', '104', '105']); assert.equal(h.pages.length, 4);
+    assert.equal(h.repo.get(h.w.id)?.lastSeenPostId, null);
   } finally { await h.service.stop(); h.db.close(); }
 });
-test('capped catch-up retains the old boundary and resumes pagination without losing the gap', async () => {
-  const h = harness();
-  try {
-    h.repo.write({ ...h.w, lastSeenPostId: '1' });
-    h.state.posts = Array.from({ length: 126 }, (_, i) => post(String(i + 1)));
-    await h.service.run(h.w.id);
-    assert.equal(h.pages.length, 5); assert.equal(h.sent.length, 100);
-    assert.equal(h.repo.get(h.w.id)?.lastSeenPostId, '1');
-    const pending = h.repo.get(h.w.id)?.postScan;
-    assert.deepEqual(pending, { cursor: '100', newestPostId: '126', accountId: h.actor.id });
-    // Repository reload preserves the continuation; ordinary saves also retain it.
-    const reloaded = new WorkflowRepository(h.db);
-    assert.deepEqual(reloaded.get(h.w.id)?.postScan, pending);
-    reloaded.save({ ...reloaded.get(h.w.id)!, name: 'Renamed' }, h.w.id);
-    h.state.fail = true; await h.service.run(h.w.id);
-    assert.equal(h.repo.get(h.w.id)?.lastSeenPostId, '1'); assert.deepEqual(h.repo.get(h.w.id)?.postScan, pending);
-    h.state.fail = false; const before = h.pages.length;
-    await h.service.run(h.w.id);
-    assert.equal(h.pages[before]?.cursor, '100');
-    assert.equal(h.sent.length, 125); assert.equal(new Set(h.sent).size, 125); assert.ok(!h.sent.includes('1'));
-    assert.equal(h.repo.get(h.w.id)?.lastSeenPostId, '126'); assert.equal(h.repo.get(h.w.id)?.postScan, null);
-    const callCount = h.calls.length, pageCount = h.pages.length;
-    await h.service.run(h.w.id);
-    assert.equal(h.pages.length, pageCount + 1); assert.equal(h.calls.length, callCount);
-  } finally { await h.service.stop(); h.db.close(); }
-});
+
 test('Post-only cursor migration excludes processed replies and unprocessed posts, preserving configuration and deduplication', () => {
   const h = harness();
   try {
@@ -309,11 +348,12 @@ test('single-user workflows expose each real AI judgment batch', async () => {
       observed.push([run.phase, run.batch?.index, run.batch?.total, run.batch?.checked, run.checked, run.matched, run.completed]);
     };
     await h.service.run(h.w.id);
-    assert.deepEqual(observed, [['analyze', 1, 30, 0, 0, 0, 0], ['analyze', 2, 5, 0, 30, 30, 0]]);
+    assert.deepEqual(observed, [['analyze', 1, 30, 0, 0, 0, 0], ['analyze', 2, 7, 0, 30, 30, 0]]);
     const run = h.service.runs()[0]!;
-    assert.deepEqual([run.checked, run.matched, run.completed], [35, 35, 35]);
-    assert.deepEqual([run.scanned, run.aiMatched], [37, 35]);
-    assert.deepEqual(run.batch, { index: 2, total: 5, checked: 5, matched: 5, completed: 5 });
+    assert.deepEqual([run.checked, run.matched], [37, 37]);
+    assert.equal(h.sent.length, 37); assert.equal(new Set(h.sent).size, 37);
+    assert.deepEqual([run.scanned, run.aiMatched], [37, 37]);
+    assert.deepEqual(run.batch, { index: 2, total: 7, checked: 7, matched: 7, completed: 7 });
   } finally { await h.service.stop(); h.db.close(); }
 });
 test('editing a workflow in flight commits neither its old profile result nor its cursor or actions', async () => {
@@ -361,7 +401,7 @@ test('manual rebuild uses a fresh Profile and latest 10 posts without consuming 
     h.state.posts.push(post('31')); await h.service.run(h.w.id);
     assert.equal(h.calls.at(-1)?.memory.recent?.text, '最近讨论 30');
     assert.deepEqual(h.sent, Array.from({ length: 29 }, (_, i) => String(i + 3)));
-    assert.equal(h.repo.get(h.w.id)?.lastSeenPostId, '31'); assert.equal(h.accounts.profile('target-id')?.memory.recent?.text, '最近讨论 30');
+    assert.equal(h.repo.get(h.w.id)?.lastSeenPostId, null); assert.equal(h.accounts.profile('target-id')?.memory.recent?.text, '最近讨论 30');
   } finally { await h.service.stop(); h.db.close(); }
 });
 test('long multiline manual portraits persist verbatim with their evidence and without external requests', async () => {

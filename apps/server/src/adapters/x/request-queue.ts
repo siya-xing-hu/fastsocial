@@ -7,7 +7,7 @@ export const X_REQUEST_INTERVAL_MS = 10_000;
 const guards = new AsyncLocalStorage<() => void>();
 const queuedRequests = new AsyncLocalStorage<boolean>();
 
-/** Continuous tasks opt in; individual manual operations dispatch immediately. */
+/** Continuous tasks queue writes; reads and individual manual operations dispatch immediately. */
 export function withQueuedXRequests<T>(work: () => T): T {
   return queuedRequests.run(true, work);
 }
@@ -24,7 +24,7 @@ interface QueueOptions {
   wait?: (milliseconds: number, signal: AbortSignal) => Promise<void>;
 }
 
-/** One instance per server, shared by all X clients, accounts and endpoints. */
+/** One write queue per server, shared by all X clients, accounts and endpoints. */
 export class XRequestQueue {
   private tail: Promise<void> = Promise.resolve();
   private readonly controller = new AbortController();
@@ -41,8 +41,8 @@ export class XRequestQueue {
     this.wait = options.wait ?? ((milliseconds, signal) => delay(milliseconds, undefined, { signal }));
   }
 
-  request<T>(request: () => Promise<T>, beforeRequest: () => void = () => {}, details: Record<string, unknown> = {}): Promise<T> {
-    if (queuedRequests.getStore()) return this.run(request, beforeRequest, details);
+  request<T>(kind: 'read' | 'write', request: () => Promise<T>, beforeRequest: () => void = () => {}, details: Record<string, unknown> = {}): Promise<T> {
+    if (kind === 'write' && queuedRequests.getStore()) return this.run(request, beforeRequest, details);
     return withTrace({ xRequestId: randomUUID(), requestMode: 'direct', ...details }, async () => {
       let started = false;
       try {
@@ -60,8 +60,13 @@ export class XRequestQueue {
   }
 
   run<T>(request: () => Promise<T>, beforeRequest: () => void = () => {}, details: Record<string, unknown> = {}): Promise<T> {
-    return withTrace({ xRequestId: randomUUID(), requestMode: 'queued', ...details }, () => {
+    return withTrace({ xRequestId: randomUUID(), requestMode: 'queued', ...details }, async () => {
       const guard = guards.getStore();
+      try { this.ensureOpen(); guard?.(); }
+      catch (error) {
+        trace('x.blocked', 'X 请求未发送', { error: errorDetails(error) });
+        throw error;
+      }
       const queuedAt = this.now();
       let waited = this.pending > 0;
       if (waited) trace('x.queued', '等待前序 X 请求完成', { requestsAhead: this.pending });
