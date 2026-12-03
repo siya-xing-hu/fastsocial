@@ -21,6 +21,7 @@ test("local service client reserves a longer default timeout for AI chat", () =>
   assert.equal(resolveLocalServiceTimeout("/api/accounts/account-1/test"), X_TEST_LOCAL_SERVICE_TIMEOUT_MS);
   for (const path of ['/api/accounts/a/following', '/api/accounts/a/following/u/unfollow', '/api/accounts/a/following/u/refresh'])
     assert.equal(resolveLocalServiceTimeout(path), X_TEST_LOCAL_SERVICE_TIMEOUT_MS);
+  assert.equal(resolveLocalServiceTimeout('/api/accounts/a/following/sync'), DEFAULT_LOCAL_SERVICE_TIMEOUT_MS);
   assert.equal(resolveLocalServiceTimeout('/api/assistant/chat'), X_TEST_LOCAL_SERVICE_TIMEOUT_MS);
   assert.equal(resolveLocalServiceTimeout('/api/assistant/posting-policy'), X_TEST_LOCAL_SERVICE_TIMEOUT_MS);
   assert.ok(X_TEST_LOCAL_SERVICE_TIMEOUT_MS >= 300_000);
@@ -125,4 +126,27 @@ test("a missing individual account or an API error is not treated as an offline 
   const broken = new LocalServiceClient(async () => new Response(JSON.stringify({ ok: false, error: { code: "INTERNAL_ERROR", message: "Database error" } }), { status: 500 }));
   await assert.rejects(() => broken.request("/api/account-config?username=demo"), (error: unknown) =>
     error instanceof LocalServiceError && error.code === "INTERNAL_ERROR");
+});
+
+test("following sync controls accept valid status and reject malformed local server results", async () => {
+  const path = '/api/accounts/demo/following/sync';
+  const valid = {
+    enabled: true, status: 'partial', lastCompletedAt: null, nextRunAt: '2026-11-16T06:30:00.000Z', pages: 5, error: null,
+    progress: { followingPages: 12, complete: false },
+  };
+  for (const data of [valid, { ...valid, status: 'idle', progress: null },
+    { ...valid, status: 'done', progress: { followingPages: 13, complete: true } }]) {
+    const client = new LocalServiceClient(async () => Response.json({ ok: true, data }));
+    assert.deepEqual(await client.request(path), data);
+  }
+  for (const data of [
+    { ...valid, pages: 6 },
+    { ...valid, progress: { ...valid.progress, complete: 'true' } },
+    { ...valid, progress: { ...valid.progress, followingPages: -1 } },
+    { ...valid, progress: { direction: 'followers', followingPages: 12, followersPages: 3 } },
+  ]) {
+    const invalid = new LocalServiceClient(async () => Response.json({ ok: true, data }));
+    await assert.rejects(() => invalid.request(path), (error: unknown) =>
+      error instanceof LocalServiceError && error.code === "LOCAL_SERVICE_INVALID_RESPONSE");
+  }
 });

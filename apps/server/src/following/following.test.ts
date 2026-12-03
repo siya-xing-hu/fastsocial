@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { createHash } from 'node:crypto';
 import Fastify from 'fastify';
 import { openDatabase } from '../db/database.ts';
 import { SettingsRepository } from '../repositories/settings-repository.ts';
@@ -8,6 +9,8 @@ import { FollowingService } from './service.ts';
 import { registerFollowingRoutes } from './routes.ts';
 import type { OutreachIdentity } from '../outreach/types.ts';
 import { AccountRequestLimitError } from '../configuration/request-limits.ts';
+import type { SocialAccount } from '@fast-social/contracts';
+import { FOLLOWING_SYNC_INTERVAL_MS, type FollowingPageReader } from './sync.ts';
 
 function fixture(failSummary = false) {
   const db = openDatabase(':memory:'), settings = new SettingsRepository(db);
@@ -142,6 +145,23 @@ test('a fresh Profile catches an untracked existing follow without a write or po
   } finally { await f.service.stop(); f.db.close(); }
 });
 
+for (const protection of ['opt_out', 'deleted'] as const) test(`a following status never weakens ${protection} protection to a follow-only skip`, async () => {
+  const f = fixture();
+  const user = { id: '9', username: 'target', name: 'Target', bio: '', fetchedAt: '' };
+  const row = f.repo.save({ ...f.repo.create('1', user, 'sync'), status: 'following', automationOptOut: protection === 'opt_out' });
+  if (protection === 'deleted') {
+    f.repo.deleteRecord(row);
+    f.repo.save(row); // A stale relationship observation cannot override the deletion marker.
+  }
+  f.x.profile = async () => { throw new Error('protected records must not read Profile'); };
+  try {
+    const identity = f.x.identity(f.a.id);
+    assert.match(f.service.followSkipReason(identity, '9', 'target', true)!, protection === 'opt_out' ? /已取消关注/ : /已删除/);
+    const result = await f.service.follow(identity, '9', 'target');
+    assert.equal(result.created, false); assert.equal(result.skipScope, 'record'); assert.deepEqual(f.calls, []);
+  } finally { await f.service.stop(); f.db.close(); }
+});
+
 test('an unsent quota-limited first follow cannot create a false manual opt-out', async () => {
   const f = fixture(), original = f.x.follow;
   f.x.follow = async () => { throw new AccountRequestLimitError('test', 'follow', 1, 1, '2099-01-01'); };
@@ -199,4 +219,590 @@ test('following AI portraits persist cited posts and a failed refresh retains bo
     const after = service.list(f.a.id)[0]!;
     assert.equal(after.summaryStatus, 'failed'); assert.equal(after.summary, saved.summary); assert.deepEqual(after.summaryEvidence, evidence);
   } finally { await service.stop(); await f.service.stop(); f.db.close(); }
+});
+
+const syncUser = (id: string, username = `user_${id}`): SocialAccount => ({
+  id, username, name: username, bio: '', fetchedAt: '2026-11-16T00:00:00.000Z',
+});
+const settle = () => new Promise<void>(resolve => setImmediate(resolve));
+
+async function waitForSync(service: FollowingService, accountId: string) {
+  for (let i = 0; i < 40; i++) {
+    const status = service.syncStatus(accountId);
+    if (status.status !== 'running') return status;
+    await settle();
+  }
+  assert.fail('同步未结束');
+}
+
+function createSyncService(f: ReturnType<typeof fixture>, fetchPage: FollowingPageReader, now: () => number, repo = f.repo) {
+  return new FollowingService(repo, f.settings, f.x, async () => {
+    assert.fail('同步不应生成画像');
+  }, fetchPage, now);
+}
+
+test('scheduled following sync is opt-in, totals five pages per batch and resumes after restart', async () => {
+  const f = fixture();
+  let now = Date.parse('2026-11-16T00:00:00Z');
+  const reads: string[] = [];
+  const target = syncUser('9', 'target');
+  f.repo.save({ ...f.repo.create('1', target, 'manual'), status: 'following', summaryStatus: 'done', summary: '保留画像' });
+  f.x.profile = async () => assert.fail('同步不应逐用户查 Profile');
+  const fetchPage: FollowingPageReader = async (accountId, actorId, cursor) => {
+    assert.equal(accountId, f.a.id);
+    assert.equal(actorId, '1');
+    reads.push(cursor ?? '');
+    switch (cursor) {
+      case undefined: return { users: [{ ...target, followedBy: true, blueVerified: true }], nextCursor: 'following-page-2' };
+      case 'following-page-2': return { users: [{ ...syncUser('11'), followedBy: true, blueVerified: true }], nextCursor: 'following-page-3' };
+      case 'following-page-3': return { users: [syncUser('12')], nextCursor: 'following-page-4' };
+      case 'following-page-4': return { users: [syncUser('13')], nextCursor: 'following-page-5' };
+      case 'following-page-5': return { users: [target, { ...syncUser('11'), followedBy: false, blueVerified: false }], nextCursor: 'following-page-6' };
+      case 'following-page-6': return { users: [{ ...syncUser('14'), followedBy: true }], nextCursor: null };
+      default: assert.fail(`未预期的关注游标：${cursor}`);
+    }
+  };
+  const service = createSyncService(f, fetchPage, () => now);
+  try {
+    assert.deepEqual(service.syncStatus(f.a.id), { enabled: false, status: 'idle', pages: 0, lastCompletedAt: null, nextRunAt: null, progress: null, error: null });
+    const configured = service.configureSync(f.a.id, true);
+    assert.equal(configured.nextRunAt, new Date(now + FOLLOWING_SYNC_INTERVAL_MS).toISOString());
+    service.start();
+    await settle();
+    assert.equal(reads.length, 0);
+    const queued = service.syncNow(f.a.id);
+    assert.equal(queued.status, 'running');
+    assert.deepEqual(queued.progress, { complete: false, followingPages: 0 });
+    assert.equal(service.syncNow(f.a.id).status, 'running');
+    const partial = await waitForSync(service, f.a.id);
+    assert.equal(partial.status, 'partial');
+    assert.equal(partial.pages, 5);
+    assert.deepEqual(partial.progress, { complete: false, followingPages: 5 });
+    assert.equal(partial.lastCompletedAt, null);
+    assert.deepEqual(reads, ['', 'following-page-2', 'following-page-3', 'following-page-4', 'following-page-5']);
+    assert.deepEqual(service.list(f.a.id).map(row => row.user.id), ['9']);
+    assert.equal(service.list(f.a.id)[0]?.followedBy, null);
+  } finally {
+    await service.stop();
+  }
+
+  const key = 'following_sync_v1:1';
+  const checkpoint = f.repo.readSetting<{ scan: Record<string, unknown> }>(key)!;
+  delete checkpoint.scan.followingPages;
+  delete checkpoint.scan.complete;
+  checkpoint.scan.direction = 'following';
+  checkpoint.scan.pageCount = 5;
+  f.repo.writeSetting(key, checkpoint);
+
+  now += FOLLOWING_SYNC_INTERVAL_MS;
+  const restartedRepo = new FollowingRepository(f.db);
+  const countLegacyPages = restartedRepo.followingPageCount.bind(restartedRepo);
+  let legacyReads = 0;
+  restartedRepo.followingPageCount = (scanId) => { legacyReads++; return countLegacyPages(scanId); };
+  const restarted = createSyncService(f, fetchPage, () => now, restartedRepo);
+  try {
+    assert.deepEqual(restarted.syncStatus(f.a.id).progress, { complete: false, followingPages: 5 });
+    assert.deepEqual(restarted.syncStatus(f.a.id).progress, { complete: false, followingPages: 5 });
+    assert.equal(legacyReads, 1);
+    assert.equal(f.repo.readSetting<{ scan: Record<string, unknown> }>(key)?.scan.followingPages, undefined);
+    restarted.start();
+    const done = await waitForSync(restarted, f.a.id);
+    assert.equal(reads.at(-1), 'following-page-6');
+    assert.equal(reads.length, 6);
+    assert.equal(done.status, 'done');
+    assert.equal(done.lastCompletedAt, new Date(now).toISOString());
+    assert.equal(done.pages, 1);
+    assert.deepEqual(done.progress, { complete: true, followingPages: 6 });
+    assert.equal(legacyReads, 1);
+    assert.equal(done.nextRunAt, new Date(now + FOLLOWING_SYNC_INTERVAL_MS).toISOString());
+    const rows = new Map(restarted.list(f.a.id).map(row => [row.user.id, row]));
+    assert.equal(rows.size, 5);
+    assert.equal(rows.get('9')?.summary, '保留画像');
+    assert.equal(rows.get('9')?.followedBy, true);
+    assert.equal(rows.get('9')?.user.blueVerified, true);
+    assert.equal(rows.get('11')?.followedBy, false);
+    assert.equal(rows.get('11')?.user.blueVerified, false);
+    assert.equal(rows.get('11')?.followedAt, null);
+    assert.equal(rows.get('12')?.followedBy, null);
+    assert.equal(rows.get('14')?.status, 'following');
+    assert.equal(rows.get('14')?.followedBy, true);
+    assert.equal(rows.get('14')?.summaryStatus, 'none');
+    assert.match(restarted.followSkipReason(f.x.identity(f.a.id), '14', 'user_14')!, /已经关注/);
+    assert.deepEqual(restarted.list(f.b.id), []);
+    assert.deepEqual(f.calls, []);
+  } finally { await restarted.stop(); await f.service.stop(); f.db.close(); }
+});
+
+test('manual sync continues the next five-page batch immediately with the schedule off, including old saved checkpoints', async () => {
+  const f = fixture();
+  const now = Date.parse('2026-11-16T00:00:00Z');
+  const reads: string[] = [];
+  const service = createSyncService(f, async (_, __, cursor) => {
+    reads.push(cursor ?? '');
+    const page = reads.length;
+    return { users: [syncUser(String(10 + page))], nextCursor: page === 11 ? null : `following-${page + 1}` };
+  }, () => now);
+  try {
+    service.syncNow(f.a.id);
+    assert.equal((await waitForSync(service, f.a.id)).pages, 5);
+    assert.deepEqual(service.list(f.a.id), []);
+
+    // A saved pre-upgrade partial batch carries the old regular cooldown, not a real throttle.
+    const key = 'following_sync_v1:1';
+    const oldState = f.repo.readSetting<Record<string, unknown>>(key)!;
+    delete oldState.retryNotBefore;
+    f.repo.writeSetting(key, { ...oldState, cooldownUntil: now + FOLLOWING_SYNC_INTERVAL_MS });
+
+    assert.equal(service.syncStatus(f.a.id).nextRunAt, null);
+    assert.equal(service.syncNow(f.a.id).status, 'running');
+    assert.equal(service.syncNow(f.a.id).status, 'running');
+    const partial = await waitForSync(service, f.a.id);
+    assert.equal(partial.status, 'partial');
+    assert.equal(partial.pages, 5);
+    assert.equal(reads[5], 'following-6');
+    assert.equal(reads.length, 10);
+    assert.deepEqual(service.list(f.a.id), []);
+
+    service.syncNow(f.a.id);
+    const done = await waitForSync(service, f.a.id);
+    assert.equal(done.status, 'done');
+    assert.equal(done.pages, 1);
+    assert.deepEqual(done.progress, { complete: true, followingPages: 11 });
+    assert.equal(done.enabled, false);
+    assert.equal(done.nextRunAt, null);
+    assert.equal(reads[10], 'following-11');
+    assert.equal(service.list(f.a.id).length, 11);
+    const restarted = createSyncService(f, async () => assert.fail('读取完成状态时不应请求 X'), () => now, new FollowingRepository(f.db));
+    try {
+      assert.deepEqual(restarted.syncStatus(f.a.id), done);
+      const legacyDone = f.repo.readSetting<Record<string, unknown>>(key)!;
+      delete legacyDone.completedProgress;
+      f.repo.writeSetting(key, legacyDone);
+      assert.equal(restarted.syncStatus(f.a.id).progress, null);
+      assert.equal(restarted.syncStatus(f.a.id).lastCompletedAt, done.lastCompletedAt);
+    } finally { await restarted.stop(); }
+  } finally { await service.stop(); await f.service.stop(); f.db.close(); }
+});
+
+test('an old Followers checkpoint publishes the saved Following list without requesting an inbound page', async () => {
+  const f = fixture();
+  const key = 'following_sync_v1:1';
+  const scanId = 'legacy-following-scan';
+  const cookie = f.settings.getX().cookies.find(row => row.id === f.a.id)!.cookie!;
+  const credential = createHash('sha256').update(f.a.id).update('\0').update(cookie).digest('hex');
+  const target = syncUser('9', 'target');
+  f.repo.save({ ...f.repo.create('1', target, 'manual'), status: 'following', followedBy: true, summaryStatus: 'done', summary: '保留画像' });
+  f.repo.writeSetting(`following_sync_page_v1:${scanId}:0000000001`, { direction: 'following', users: [target, syncUser('10')] });
+  f.repo.writeSetting(`following_sync_page_v1:${scanId}:0000000002`, { direction: 'followers', users: [syncUser('15')] });
+  const legacy = {
+    accountId: f.a.id, enabled: false, status: 'failed', lastCompletedAt: null, scheduledAt: null, retryNotBefore: 0,
+    pages: 1, error: 'X 网页请求 Followers 失败（404）', revision: 1, completedProgress: null,
+    scan: { id: scanId, credential, direction: 'followers', cursor: 'inbound-cursor', visited: ['inbound-cursor'], pageCount: 2, followingPages: 1, followersPages: 1, changedTargets: [] },
+  };
+  const now = Date.parse('2026-11-16T00:00:00Z');
+  const service = createSyncService(f, async () => assert.fail('已读完的旧 Following 不应再请求上游'), () => now);
+  try {
+    const limited = { ...legacy, retryNotBefore: now + 5_000, error: 'X 关注关系读取已限流，暂停本次同步' };
+    f.repo.writeSetting(key, limited);
+    assert.equal(service.syncStatus(f.a.id).status, 'failed');
+    assert.equal(service.syncStatus(f.a.id).error, limited.error);
+    assert.throws(() => service.syncNow(f.a.id), /X 限流或账号读取额度/);
+
+    f.repo.writeSetting(key, legacy);
+    const restored = service.syncStatus(f.a.id);
+    assert.deepEqual(restored.progress, { complete: true, followingPages: 1 });
+    assert.equal(restored.status, 'partial');
+    assert.equal(restored.error, null);
+    assert.deepEqual(f.repo.readSetting(key), legacy);
+    service.syncNow(f.a.id);
+    const result = await waitForSync(service, f.a.id);
+    assert.equal(result.status, 'done');
+    assert.equal(result.pages, 0);
+    assert.deepEqual(result.progress, { complete: true, followingPages: 1 });
+    const rows = new Map(service.list(f.a.id).map(row => [row.user.id, row]));
+    assert.deepEqual([...rows.keys()].sort(), ['10', '9']);
+    assert.equal(rows.get('9')?.followedBy, true);
+    assert.equal(rows.get('9')?.summary, '保留画像');
+    assert.equal(rows.get('10')?.followedBy, null);
+    assert.equal(f.db.prepare('SELECT count(*) AS n FROM settings WHERE key GLOB ?').get(`following_sync_page_v1:${scanId}:*`)?.n, 0);
+  } finally { await service.stop(); await f.service.stop(); f.db.close(); }
+});
+
+test('Following uses typed inbound evidence, preserves known flags only for still-followed users, and never infers inbound removal', async () => {
+  const f = fixture();
+  function remember(id: string, status: 'following' | 'not_following', followedBy: boolean) {
+    return f.repo.save({ ...f.repo.create('1', { ...syncUser(id), blueVerified: true }, 'sync'), status, followedBy, summaryStatus: 'done', summary: `画像 ${id}` });
+  }
+  remember('21', 'following', true);
+  remember('22', 'following', true);
+  remember('23', 'following', false);
+  remember('24', 'following', true);
+  remember('25', 'not_following', true);
+  f.repo.save({ ...f.repo.create('2', syncUser('21'), 'sync'), status: 'following', followedBy: false, summaryStatus: 'none' });
+  const service = createSyncService(f, async () => ({
+    nextCursor: null,
+    users: [
+      syncUser('21'),
+      { ...syncUser('22'), followedBy: false, blueVerified: false },
+      { ...syncUser('23'), followedBy: true },
+      { ...syncUser('25'), followedBy: null },
+      syncUser('26'),
+    ],
+  }), Date.now);
+  try {
+    service.syncNow(f.a.id);
+    assert.equal((await waitForSync(service, f.a.id)).status, 'done');
+    const rows = new Map(service.list(f.a.id).map(row => [row.user.id, row]));
+    assert.deepEqual([...rows.values()].map(({ user, status, followedBy }) => [user.id, status, followedBy]).sort(), [
+      ['21', 'following', true], ['22', 'following', false], ['23', 'following', true],
+      ['24', 'not_following', true], ['25', 'following', null], ['26', 'following', null],
+    ]);
+    assert.equal(rows.get('24')?.summary, '画像 24');
+    assert.equal(rows.get('21')?.user.blueVerified, true);
+    assert.equal(rows.get('22')?.user.blueVerified, false);
+    assert.equal(rows.get('26')?.user.blueVerified, undefined);
+    assert.ok(!Object.hasOwn(rows.get('23')!.user, 'followedBy'));
+    assert.equal(service.list(f.b.id)[0]?.followedBy, false);
+    assert.equal(service.followSkipReason(f.x.identity(f.a.id), '24', 'user_24'), null);
+  } finally { await service.stop(); await f.service.stop(); f.db.close(); }
+});
+
+test('individual profile and portrait refreshes preserve a known blue badge when omitted and accept explicit changes', async () => {
+  const f = fixture();
+  f.state.set('1', true);
+  const target = { ...syncUser('9', 'target'), blueVerified: true };
+  const saved = f.repo.save({ ...f.repo.create('1', target, 'sync'), status: 'following', summaryStatus: 'none' });
+  const originalProfile = f.x.profile;
+  let verification: boolean | undefined;
+  f.x.profile = async (...args) => {
+    const profile = await originalProfile(...args);
+    return { ...profile, account: { ...profile.account, ...(verification === undefined ? {} : { blueVerified: verification }) } };
+  };
+  const generatePortrait = async () => {
+    f.service.enqueue(f.a.id, saved.id);
+    for (let i = 0; i < 20; i++) {
+      const row = f.repo.get('1', saved.id)!;
+      if (row.summaryStatus === 'done') return row;
+      await settle();
+    }
+    assert.fail('画像更新未完成');
+  };
+  try {
+    assert.equal((await f.service.refresh(f.a.id, saved.id)).user.blueVerified, true);
+    assert.equal((await generatePortrait()).user.blueVerified, true);
+    verification = false;
+    assert.equal((await generatePortrait()).user.blueVerified, false);
+    verification = undefined;
+    assert.equal((await f.service.refresh(f.a.id, saved.id)).user.blueVerified, false);
+  } finally { await f.service.stop(); f.db.close(); }
+});
+
+test('following sync records the first local relationship time without moving it on a later scan or restart', async () => {
+  const f = fixture();
+  const original = '2026-11-10T00:00:00.000Z', priorFollow = '2026-11-09T00:00:00.000Z';
+  const newlySynced = syncUser('11');
+  const legacy = f.repo.save({ ...f.repo.create('1', syncUser('12'), 'sync'), status: 'following', updatedAt: original });
+  const manual = f.repo.save({ ...f.repo.create('1', syncUser('13'), 'manual'), status: 'following', followedAt: priorFollow });
+  const pending = f.repo.save({ ...f.repo.create('1', syncUser('14'), 'manual'), status: 'pending', followedBy: true });
+  let now = Date.parse('2026-11-16T00:00:00Z');
+  const firstSync = new Date(now).toISOString();
+  let users = [newlySynced, legacy.user, manual.user, pending.user];
+  const service = createSyncService(f, async () => ({ users, nextCursor: null }), () => now);
+  try {
+    service.syncNow(f.a.id);
+    assert.equal((await waitForSync(service, f.a.id)).status, 'done');
+    assert.equal(f.repo.find('1', newlySynced)?.relationshipRecordedAt, firstSync);
+    assert.equal(f.repo.get('1', legacy.id)?.relationshipRecordedAt, original);
+    assert.equal(f.repo.get('1', manual.id)?.relationshipRecordedAt, priorFollow);
+    assert.equal(f.repo.get('1', pending.id)?.relationshipRecordedAt, undefined);
+
+    now += FOLLOWING_SYNC_INTERVAL_MS;
+    users = [legacy.user];
+    service.syncNow(f.a.id);
+    assert.equal((await waitForSync(service, f.a.id)).status, 'done');
+    const restarted = new FollowingRepository(f.db);
+    assert.equal(restarted.find('1', newlySynced)?.status, 'not_following');
+    assert.equal(restarted.find('1', newlySynced)?.relationshipRecordedAt, firstSync);
+    assert.equal(restarted.get('1', legacy.id)?.relationshipRecordedAt, original);
+    assert.equal(restarted.get('1', pending.id)?.relationshipRecordedAt, undefined);
+  } finally { await service.stop(); await f.service.stop(); f.db.close(); }
+});
+
+test('a manual check timestamps confirmed inbound relationships and preserves the original date for a lost legacy relation', async () => {
+  const f = fixture();
+  const target = syncUser('9', 'target');
+  const original = '2026-11-10T00:00:00.000Z';
+  const legacy = f.repo.save({ ...f.repo.create('1', target, 'sync'), status: 'following', updatedAt: original, summaryStatus: 'done' });
+  const unknown = f.repo.save({ ...f.repo.create('2', target, 'manual'), status: 'not_following', summaryStatus: 'done' });
+  const originalProfile = f.x.profile;
+  let inbound: boolean | null = null;
+  const profile = async (...args: Parameters<typeof originalProfile>) => ({ ...await originalProfile(...args), followedBy: inbound });
+  const service = new FollowingService(f.repo, f.settings, { ...f.x, profile }, async () => assert.fail('核对关系不应生成画像'));
+  try {
+    const unchecked = await service.refresh(f.b.id, unknown.id);
+    assert.equal(unchecked.relationshipRecordedAt, undefined);
+    inbound = false;
+    assert.equal((await service.refresh(f.b.id, unknown.id)).relationshipRecordedAt, undefined);
+    const lost = await service.refresh(f.a.id, legacy.id);
+    assert.equal(lost.status, 'not_following');
+    assert.equal(lost.followedBy, false);
+    assert.notEqual(lost.updatedAt, original);
+    assert.equal(lost.relationshipRecordedAt, original);
+
+    inbound = true;
+    const confirmed = await service.refresh(f.b.id, unknown.id);
+    assert.equal(confirmed.followedAt, null);
+    assert.equal(confirmed.relationshipRecordedAt, confirmed.checkedAt);
+    assert.ok(confirmed.relationshipRecordedAt);
+    const edited = service.editSummary(f.b.id, unknown.id, '本地编辑');
+    assert.equal(edited.relationshipRecordedAt, confirmed.relationshipRecordedAt);
+  } finally { await service.stop(); await f.service.stop(); f.db.close(); }
+});
+
+test('rate-limit resets path and invalid cursors preserve the published following list', async () => {
+  const f = fixture();
+  let now = Date.parse('2026-11-16T00:00:00Z');
+  const reset = now + 2 * FOLLOWING_SYNC_INTERVAL_MS;
+  const target = syncUser('9', 'target');
+  f.repo.save({ ...f.repo.create('1', target, 'manual'), status: 'following', summaryStatus: 'done' });
+  let reads = 0;
+  const service = createSyncService(f, async (_, __, cursor) => {
+    reads++;
+    if (reads === 2) {
+      assert.equal(cursor, 'page-2');
+      throw Object.assign(new Error('测试额度拒绝'), { status: 429, retryAt: reset });
+    }
+    assert.equal(cursor, reads === 3 ? 'page-2' : undefined);
+    return { users: [], nextCursor: 'page-2' };
+  }, () => now);
+  try {
+    service.syncNow(f.a.id);
+    const blocked = await waitForSync(service, f.a.id);
+    assert.equal(blocked.status, 'failed');
+    assert.deepEqual(blocked.progress, { complete: false, followingPages: 1 });
+    assert.equal(blocked.nextRunAt, null);
+    assert.equal(reads, 2);
+    now += FOLLOWING_SYNC_INTERVAL_MS;
+    assert.throws(() => service.syncNow(f.a.id), /X 限流或账号读取额度.*北京时间/);
+    assert.equal(reads, 2);
+    now = reset;
+    service.syncNow(f.a.id);
+    const badCursor = await waitForSync(service, f.a.id);
+    assert.equal(badCursor.status, 'failed');
+    assert.equal(badCursor.progress, null);
+    assert.match(badCursor.error!, /重复.*游标/);
+    assert.equal(badCursor.lastCompletedAt, null);
+    assert.equal(service.list(f.a.id)[0]?.status, 'following');
+    assert.equal(f.db.prepare("SELECT count(*) AS n FROM settings WHERE key LIKE 'following_sync_page_v1:%'").get()?.n, 0);
+    assert.equal(reads, 3);
+  } finally { await service.stop(); await f.service.stop(); f.db.close(); }
+});
+
+test('a persisted local quota reset and automatic schedule stay independent', async () => {
+  const f = fixture();
+  let now = Date.parse('2026-11-16T15:45:00Z');
+  const reset = Date.parse('2026-11-16T16:00:00Z');
+  let reads = 0;
+  const service = createSyncService(f, async () => {
+    if (++reads === 1) throw new AccountRequestLimitError('test', 'profile', 10, 10, new Date(reset).toISOString());
+    return { users: [], nextCursor: null };
+  }, () => now);
+  try {
+    service.configureSync(f.a.id, true);
+    service.syncNow(f.a.id);
+    const blocked = await waitForSync(service, f.a.id);
+    assert.equal(blocked.status, 'failed');
+    assert.match(blocked.error!, /每日额度已用尽/);
+    assert.equal(blocked.nextRunAt, new Date(now + FOLLOWING_SYNC_INTERVAL_MS).toISOString());
+    assert.throws(() => service.syncNow(f.a.id), /北京时间.*00:00:00/);
+    assert.equal(reads, 1);
+
+    now = reset;
+    service.syncNow(f.a.id);
+    const done = await waitForSync(service, f.a.id);
+    assert.equal(done.status, 'done');
+    assert.equal(done.nextRunAt, new Date(reset + FOLLOWING_SYNC_INTERVAL_MS).toISOString());
+    assert.equal(reads, 2);
+  } finally { await service.stop(); await f.service.stop(); f.db.close(); }
+});
+
+test('rate-limit backoff saved by the old release still blocks manual starts until expiry', async () => {
+  const f = fixture();
+  let now = Date.parse('2026-11-16T00:00:00Z');
+  const reset = now + 2 * FOLLOWING_SYNC_INTERVAL_MS;
+  let reads = 0;
+  const service = createSyncService(f, async () => {
+    reads++;
+    return { users: [], nextCursor: null };
+  }, () => now);
+  try {
+    f.repo.writeSetting('following_sync_v1:1', {
+      accountId: f.a.id, enabled: false, status: 'failed', lastCompletedAt: null, scheduledAt: null, cooldownUntil: reset,
+      pages: 0, error: 'X 关注关系读取已限流，暂停本次同步', revision: 1, scan: null,
+    });
+    assert.equal(service.syncStatus(f.a.id).nextRunAt, null);
+    assert.throws(() => service.syncNow(f.a.id), /X 限流或账号读取额度/);
+    assert.equal(reads, 0);
+    now = reset;
+    service.syncNow(f.a.id);
+    assert.equal((await waitForSync(service, f.a.id)).status, 'done');
+    assert.equal(reads, 1);
+  } finally { await service.stop(); await f.service.stop(); f.db.close(); }
+});
+
+test('sync started during manual unfollow merges other records without restoring the manual relationship', async () => {
+  const f = fixture();
+  f.state.set('1', true);
+  const target = syncUser('9', 'target');
+  const existing = f.repo.save({ ...f.repo.create('1', target, 'manual'), status: 'following', summaryStatus: 'done' });
+  const originalUnfollow = f.x.unfollow;
+  let release!: () => void;
+  const barrier = new Promise<void>(resolve => { release = resolve; });
+  f.x.unfollow = async identity => {
+    await barrier;
+    return originalUnfollow(identity);
+  };
+  const service = createSyncService(f, async () => ({
+    users: [{ ...target, followedBy: true }, syncUser('11'), { ...syncUser('12'), followedBy: true }],
+    nextCursor: null,
+  }), Date.now);
+  try {
+    const operation = service.unfollow(f.a.id, existing.id);
+    await settle();
+    assert.equal(service.list(f.a.id)[0]?.status, 'pending');
+    service.syncNow(f.a.id);
+    await settle();
+    assert.equal(service.syncStatus(f.a.id).pages, 1);
+    assert.equal(service.syncStatus(f.a.id).status, 'running');
+    assert.deepEqual(service.syncStatus(f.a.id).progress, { complete: true, followingPages: 1 });
+    release();
+    assert.equal((await operation).status, 'not_following');
+    assert.equal((await waitForSync(service, f.a.id)).status, 'done');
+    const rows = new Map(service.list(f.a.id).map(row => [row.user.id, row]));
+    assert.equal(rows.get('9')?.status, 'not_following');
+    assert.equal(rows.get('11')?.status, 'following');
+    assert.equal(rows.get('12')?.followedBy, true);
+    assert.match(service.followSkipReason(f.x.identity(f.a.id), '9', 'target')!, /已取消关注/);
+    assert.deepEqual(f.calls, ['unfollow:1']);
+  } finally { release(); await service.stop(); await f.service.stop(); f.db.close(); }
+});
+
+test('delete is local and actor-scoped; scan and automation cannot resurrect it before manual add', async () => {
+  const f = fixture();
+  const target = syncUser('9', 'target');
+  const row = f.repo.save({ ...f.repo.create('1', target, 'manual'), status: 'following', summaryStatus: 'done', summary: '已删除画像' });
+  const other = f.repo.save({ ...f.repo.create('2', target, 'manual'), status: 'following', summaryStatus: 'done' });
+  const service = new FollowingService(f.repo, f.settings, f.x, async () => ({ summary: '', summaryEvidence: [] }),
+    async () => ({ users: [target], nextCursor: null }));
+  const app = Fastify();
+  registerFollowingRoutes(app, service);
+  try {
+    assert.equal((await app.inject({ method: 'DELETE', url: `/api/accounts/${f.b.id}/following/${row.id}` })).statusCode, 500);
+    const deleted = await app.inject({ method: 'DELETE', url: `/api/accounts/${f.a.id}/following/${row.id}` });
+    assert.deepEqual(deleted.json(), { ok: true, data: { deleted: true } });
+    assert.equal(f.repo.get('1', row.id), undefined);
+    assert.equal(f.repo.get('2', other.id)?.id, other.id);
+    assert.deepEqual(f.calls, []);
+    const path = `/api/accounts/${f.a.id}/following/sync`;
+    assert.equal((await app.inject({ method: 'PUT', url: path, payload: { enabled: 'true' } })).statusCode, 500);
+    assert.equal((await app.inject({ method: 'POST', url: path })).statusCode, 200);
+    assert.equal((await waitForSync(service, f.a.id)).status, 'done');
+    assert.deepEqual(service.list(f.a.id), []);
+    assert.match(service.followSkipReason(f.x.identity(f.a.id), '9', 'target')!, /已删除/);
+    const skipped = await service.follow(f.x.identity(f.a.id), '9', 'target');
+    assert.equal(skipped.created, false); assert.equal(skipped.skipScope, 'record');
+    f.state.set('1', true);
+    const restored = await service.add(f.a.id, 'target', '9');
+    assert.notEqual(restored.id, row.id);
+    assert.equal(service.list(f.a.id)[0]?.id, restored.id);
+    assert.equal(restored.summary, '');
+    assert.deepEqual(f.calls, []);
+  } finally { await app.close(); await service.stop(); await f.service.stop(); f.db.close(); }
+});
+
+test('rotating the selected account cookie discards its staged snapshot without touching another account', async () => {
+  const f = fixture();
+  const original = syncUser('9', 'target'), outdated = syncUser('15'), fresh = syncUser('16');
+  f.repo.save({ ...f.repo.create('1', original, 'manual'), status: 'following', summaryStatus: 'done' });
+  f.repo.save({ ...f.repo.create('2', original, 'manual'), status: 'following', summaryStatus: 'done' });
+  let now = 0, reads = 0, release!: () => void;
+  const barrier = new Promise<void>(resolve => { release = resolve; });
+  const service = createSyncService(f, async (accountId, actorId, cursor) => {
+    assert.equal(accountId, f.a.id);
+    assert.equal(actorId, '1');
+    reads++;
+    if (reads === 1) return { users: [outdated], nextCursor: 'old-cursor' };
+    if (reads === 2) {
+      assert.equal(cursor, 'old-cursor');
+      await barrier;
+      return { users: [], nextCursor: null };
+    }
+    assert.equal(cursor, undefined);
+    return { users: [fresh], nextCursor: null };
+  }, () => now);
+  try {
+    service.syncNow(f.a.id);
+    await settle();
+    assert.equal(reads, 2);
+    f.settings.configuration.saveAccount({ name: 'EN', username: 'actor_a', cookie: 'auth_token=rotated; ct0=rotated; twid=u%3D1' }, f.a.id);
+    release();
+    const failed = await waitForSync(service, f.a.id);
+    assert.equal(failed.status, 'failed');
+    assert.match(failed.error!, /凭证已更新/);
+    assert.equal(service.list(f.a.id)[0]?.status, 'following');
+
+    now += FOLLOWING_SYNC_INTERVAL_MS;
+    service.syncNow(f.a.id);
+    assert.equal((await waitForSync(service, f.a.id)).status, 'done');
+    assert.ok(service.list(f.a.id).some(row => row.user.id === fresh.id));
+    assert.ok(!service.list(f.a.id).some(row => row.user.id === outdated.id));
+    assert.equal(service.followSkipReason(f.x.identity(f.a.id), '9', 'target'), null);
+    assert.equal(service.list(f.b.id)[0]?.status, 'following');
+    assert.equal(reads, 3);
+  } finally { release(); await service.stop(); await f.service.stop(); f.db.close(); }
+});
+
+test('disabling an enabled plan leaves the in-flight page unpublished and stops further reads', async () => {
+  const f = fixture();
+  let release!: () => void, pages = 0;
+  const barrier = new Promise<void>(resolve => { release = resolve; });
+  const service = createSyncService(f, async () => {
+    pages++;
+    await barrier;
+    return { users: [syncUser('9', 'target')], nextCursor: null };
+  }, Date.now);
+  try {
+    service.configureSync(f.a.id, true);
+    service.syncNow(f.a.id);
+    await settle();
+    assert.equal(pages, 1);
+    assert.equal(service.configureSync(f.a.id, false).enabled, false);
+    release();
+    await settle();
+    assert.equal(service.syncStatus(f.a.id).status, 'idle');
+    assert.equal(pages, 1);
+    assert.deepEqual(service.list(f.a.id), []);
+  } finally { release(); await service.stop(); await f.service.stop(); f.db.close(); }
+});
+
+test('a portrait already generating cannot recreate a deleted record', async () => {
+  const f = fixture();
+  const target = syncUser('9', 'target');
+  const row = f.repo.save({ ...f.repo.create('1', target, 'manual'), status: 'following', summaryStatus: 'done' });
+  let release!: () => void;
+  const barrier = new Promise<void>(resolve => { release = resolve; });
+  const service = new FollowingService(f.repo, f.settings, f.x, async () => {
+    await barrier;
+    return { summary: '应丢弃的晚到内容', summaryEvidence: [] };
+  });
+  try {
+    service.enqueue(f.a.id, row.id);
+    await settle();
+    assert.equal(service.list(f.a.id)[0]?.summaryStatus, 'running');
+    await service.deleteRecord(f.a.id, row.id);
+    release();
+    await settle();
+    assert.equal(f.repo.get('1', row.id), undefined);
+    assert.deepEqual(service.list(f.a.id), []);
+  } finally { release(); await service.stop(); await f.service.stop(); f.db.close(); }
 });

@@ -1,4 +1,4 @@
-import type { SocialPost, SocialAccount, TimelinePage } from "@fast-social/contracts";
+import type { FollowingSyncPage, FollowingSyncUser, SocialPost, SocialAccount, TimelinePage } from "@fast-social/contracts";
 
 type JsonObject = Record<string, unknown>;
 
@@ -142,16 +142,79 @@ function asString(value: unknown): string | undefined {
 
 export function parseXAccount(payload: unknown, username: string): SocialAccount {
   const user = asObject(getPath(payload, ['data', 'user', 'result']));
+  return mapXAccount(user, parseXUserId(payload), username);
+}
+
+function mapXAccount(user: JsonObject | undefined, id: string, username: string): SocialAccount {
   const legacy = asObject(user?.legacy);
   const core = asObject(user?.core);
   return {
-    id: parseXUserId(payload),
+    id,
     username: asString(core?.screen_name) ?? asString(legacy?.screen_name) ?? username,
     name: asString(core?.name) ?? asString(legacy?.name) ?? username,
     bio: asString(asObject(user?.profile_bio)?.description) ?? asString(legacy?.description) ?? '',
     fetchedAt: new Date().toISOString(),
     ...(typeof user?.is_blue_verified === 'boolean' ? { blueVerified: user.is_blue_verified } : {}),
   };
+}
+
+export function parseXFollowingPage(payload: unknown, actorId: string): FollowingSyncPage {
+  const invalid = () => new Error('X 关注关系响应结构不完整，保留上次同步结果');
+  const owner = asObject(getPath(payload, ['data', 'user', 'result']));
+  const instructions = getPath(owner, ['timeline', 'timeline', 'instructions'])
+    ?? getPath(owner, ['timeline_v2', 'timeline', 'instructions']);
+  if (!owner || (owner.rest_id !== undefined && owner.rest_id !== actorId) || !Array.isArray(instructions)) {
+    throw invalid();
+  }
+
+  const users = new Map<string, FollowingSyncUser>();
+  const cursors = new Set<string>();
+  let foundPage = instructions.length === 0;
+  let terminated = false;
+  for (const rawInstruction of instructions) {
+    const instruction = asObject(rawInstruction);
+    if (instruction?.type === 'TimelineTerminateTimeline') {
+      if (instruction.direction === 'Bottom') {
+        foundPage = true;
+        terminated = true;
+      }
+      continue;
+    }
+    if (instruction?.type !== 'TimelineAddEntries' && instruction?.type !== 'TimelineReplaceEntry') continue;
+    const entries = instruction.type === 'TimelineAddEntries' ? instruction.entries : [instruction.entry];
+    if (!Array.isArray(entries)) throw invalid();
+    if (instruction.type === 'TimelineAddEntries') foundPage = true;
+    for (const rawEntry of entries) {
+      const entry = asObject(rawEntry);
+      const content = asObject(entry?.content);
+      if (!entry || !content) throw invalid();
+      if (content.cursorType === 'Bottom') {
+        const cursor = asString(content.value);
+        if (!cursor) throw invalid();
+        foundPage = true;
+        cursors.add(cursor);
+        continue;
+      }
+      if (content.cursorType === 'Top') continue;
+      const item = asObject(content.itemContent);
+      if (item?.promotedMetadata || content.promotedMetadata) continue;
+      const user = asObject(asObject(item?.user_results)?.result);
+      const id = asString(user?.rest_id);
+      const username = asString(asObject(user?.core)?.screen_name) ?? asString(asObject(user?.legacy)?.screen_name);
+      if (!id || !/^\d+$/.test(id) || !username || !/^[A-Za-z0-9_]{1,15}$/.test(username) || id === actorId) {
+        throw invalid();
+      }
+      const followedBy = asObject(user?.relationship_perspectives)?.followed_by ?? asObject(user?.legacy)?.followed_by;
+      const prior = users.get(id);
+      users.set(id, {
+        ...prior,
+        ...mapXAccount(user, id, username),
+        followedBy: typeof followedBy === 'boolean' ? followedBy : prior?.followedBy ?? null,
+      });
+    }
+  }
+  if (!foundPage || cursors.size > 1) throw invalid();
+  return { users: [...users.values()], nextCursor: terminated ? null : cursors.values().next().value ?? null };
 }
 
 export function parseXTimelinePage(payload: unknown, username: string): TimelinePage {

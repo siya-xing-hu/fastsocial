@@ -27,6 +27,7 @@ function requestLabel(system: 'X' | 'AI' | 'Telegram', url: string): string {
   const operation = new URL(url).pathname.split('/').at(-1) ?? '';
   return ({ HomeTimeline: '获取账号首页', UserByScreenName: '获取用户 Profile', UserByRestId: '获取用户 Profile',
     UserTweets: '获取用户 Post', UserTweetsAndReplies: '获取用户 Post 与回复', CreateTweet: '回复 Post',
+    Following: '同步我的关注', Followers: '同步我的粉丝',
     NotificationsTimeline: '读取账号通知', TweetDetail: '读取帖子评论／点赞状态', FavoriteTweet: '点赞',
     'create.json': '关注作者', 'destroy.json': '取消关注', 'show.json': '查询关注关系',
   } as Record<string, string>)[operation] ?? `X ${operation}`;

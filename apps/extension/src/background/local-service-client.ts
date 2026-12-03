@@ -1,6 +1,6 @@
 import type { ApiResponse } from "@fast-social/contracts";
 import { INCOMPATIBLE_SERVICE_MESSAGE, LocalServiceError } from "../common/local-service-error.ts";
-import { validateLocalServiceResponse } from "../common/local-service-contract.ts";
+import { FOLLOWING_SYNC_PATH, validateLocalServiceResponse } from "../common/local-service-contract.ts";
 export { LocalServiceError } from "../common/local-service-error.ts";
 
 const BASE_URL = "http://127.0.0.1:5127";
@@ -22,6 +22,7 @@ export function resolveLocalServiceTimeout(
   }
   if (path === "/api/test/x") return X_TEST_LOCAL_SERVICE_TIMEOUT_MS;
   if (/^\/api\/accounts\/[^/]+\/test$/.test(path)) return X_TEST_LOCAL_SERVICE_TIMEOUT_MS;
+  if (FOLLOWING_SYNC_PATH.test(path)) return DEFAULT_LOCAL_SERVICE_TIMEOUT_MS;
   if (/^\/api\/accounts\/[^/]+\/following(?:\/|$)/.test(path)) return X_TEST_LOCAL_SERVICE_TIMEOUT_MS;
   if (path === "/api/test/telegram") return TELEGRAM_TEST_LOCAL_SERVICE_TIMEOUT_MS;
   if (/^\/api\/workflows\/[^/]+\/(preview|profile(?:\/refresh)?)$/.test(path)) return MONITOR_TEST_LOCAL_SERVICE_TIMEOUT_MS;

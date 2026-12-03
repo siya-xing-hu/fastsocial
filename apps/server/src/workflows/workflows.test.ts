@@ -1011,7 +1011,9 @@ for (const mode of ['already_following', 'opt_out', 'profile_failure', 'other_ac
     const w = f.repo.save(f.input);
     try {
       await service.run(w.id); retrying = true;
-      if (mode === 'opt_out') followingRepo.save({ ...followingRepo.list('1')[0]!, status: 'not_following' });
+      if (mode === 'opt_out') {
+        followingRepo.save({ ...followingRepo.list('1')[0]!, status: 'not_following', automationOptOut: true });
+      }
       if (mode === 'other_actor') {
         const record = f.repo.records(w.id)[0]!;
         f.repo.record({ ...record, actorId: '99', resume: { ...record.resume!, actorId: '99' } });

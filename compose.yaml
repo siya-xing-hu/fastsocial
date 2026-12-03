@@ -19,3 +19,11 @@ services:
       - ./dist:/output
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    networks:
+      - default
+      - relay
+
+networks:
+  relay:
+    external: true
+    name: openai-relay_default

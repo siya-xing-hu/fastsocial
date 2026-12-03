@@ -3,6 +3,7 @@ import "./runtime-config.test.ts";
 import './observability/trace.test.ts';
 import "./adapters/x/x-parser.test.ts";
 import "./adapters/x/x-client.test.ts";
+import './adapters/x/following-page.test.ts';
 import './adapters/x/request-queue.test.ts';
 import "./ai/ai-matcher.test.ts";
 import "./ai/response-content.test.ts";

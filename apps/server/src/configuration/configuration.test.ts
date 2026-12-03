@@ -1,5 +1,8 @@
 import { XRequestQueue } from '../adapters/x/request-queue.ts';
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { createApp } from "../app.ts";
 import { openDatabase } from "../db/database.ts";
@@ -179,4 +182,43 @@ test("refreshing a Cookie cannot silently replace the account identity", () => {
   assert.equal(repo.accounts()[0]?.actorId, "9");
   assert.equal(repo.resolve("9", "").autoTranslate, true);
   db.close();
+});
+
+test("account edits still work with the removed Followers header column in an older database", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "fastsocial-configuration-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, "test.db");
+  const initialDb = openDatabase(path);
+  const input = { name: "旧账号", username: "old_account", cookie: cookie("28"), autoTranslate: true };
+  const legacyValue = "fake-unused-header";
+  let id: string;
+  try {
+    assert.ok(!(initialDb.prepare("PRAGMA table_info(managed_accounts)").all()).some(column => column.name === "client_transaction_id"));
+    ({ id } = new SettingsRepository(initialDb).configuration.saveAccount(input));
+    initialDb.exec("ALTER TABLE managed_accounts ADD COLUMN client_transaction_id TEXT NOT NULL DEFAULT ''");
+    initialDb.prepare("UPDATE managed_accounts SET client_transaction_id = ? WHERE id = ?").run(legacyValue, id);
+  } finally {
+    initialDb.close();
+  }
+
+  const database = openDatabase(path);
+  const app = createApp({ database });
+  try {
+    const updated = await app.inject({ method: "PUT", url: `/api/accounts/${id}`, payload: { name: "更新后的账号", username: input.username } });
+    assert.equal(updated.statusCode, 200);
+    const account = updated.json().data;
+    assert.equal(account.id, id);
+    assert.equal(account.actorId, "28");
+    assert.equal(account.name, "更新后的账号");
+    assert.equal(account.autoTranslate, true);
+    const settings = new SettingsRepository(database);
+    assert.equal(settings.getX().cookies[0]?.cookie, input.cookie);
+    for (const object of [account, settings.getPublic(), settings.getX()]) {
+      const serialized = JSON.stringify(object);
+      assert.ok(!serialized.includes(legacyValue));
+      assert.ok(!/clientTransactionId/i.test(serialized));
+    }
+  } finally {
+    await app.close();
+  }
 });

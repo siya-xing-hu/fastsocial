@@ -1,8 +1,8 @@
 import type { SettingsRepository } from "../../repositories/settings-repository.ts";
 import type { StoredXCookie } from "../../repositories/settings-repository.ts";
 import { X_FEATURES, X_OPERATIONS, X_WEB_BEARER_TOKEN, X_WEB_USER_AGENT } from "./x-operations.ts";
-import { parseXTimeline, parseXUserId, parseXAccount, parseXTimelinePage, parseXHomeTimeline } from "./x-parser.ts";
-import type { SocialPost, SocialAccount, TimelinePage } from "@fast-social/contracts";
+import { parseXTimeline, parseXUserId, parseXAccount, parseXTimelinePage, parseXHomeTimeline, parseXFollowingPage } from "./x-parser.ts";
+import type { FollowingSyncPage, SocialPost, SocialAccount, TimelinePage } from "@fast-social/contracts";
 import { AccountRequestLimitError } from '../../configuration/request-limits.ts';
 import { withXRequestGuard, type XRequestQueue } from './request-queue.ts';
 
@@ -12,6 +12,15 @@ export type RandomLike = () => number;
 const X_AUTH_ERROR_CODES = new Set([32, 89, 99, 215, 353]);
 
 class XAuthenticationError extends Error {}
+
+export class XRelationshipRateLimitError extends Error {
+  readonly status = 429;
+  readonly retryAt: number | null;
+  constructor(retryAt: number | null) {
+    super('X 关注关系读取已限流，暂停本次同步');
+    this.retryAt = retryAt;
+  }
+}
 
 export class XClient {
   private readonly settings: SettingsRepository;
@@ -60,6 +69,22 @@ export class XClient {
         userId: account.id, count: 40, includePromotedContent: false,
         withCommunity: true, withVoice: true, withQuickPromoteEligibilityTweetFields: false, ...(cursor ? { cursor } : {}),
       }, `https://x.com/${encodeURIComponent(account.username)}${surface === 'replies' ? '/with_replies' : ''}`, id), account.username), cookieId);
+  }
+
+  async fetchFollowingPage(accountId: string, actorId: string, cursor?: string): Promise<FollowingSyncPage> {
+    const account = this.settings.configuration.accounts().find(item => item.id === accountId);
+    if (!account || account.actorId !== actorId || !/^\d+$/.test(actorId)) throw new Error('执行账号身份已变化，无法同步关注关系');
+    const referer = `https://x.com/${encodeURIComponent(account.username)}/following`;
+    return this.withCookie(async (cookie, id) => {
+      const payload = await this.graphql(cookie, X_OPERATIONS.following, {
+        userId: actorId,
+        count: 20,
+        includePromotedContent: false,
+        withGrokTranslatedBio: true,
+        ...(cursor ? { cursor } : {}),
+      }, referer, id);
+      return parseXFollowingPage(payload, actorId);
+    }, accountId);
   }
 
   private async withCookie<T>(action: (cookie: string, accountId: string) => Promise<T>, cookieId?: string): Promise<T> {
@@ -136,7 +161,13 @@ export class XClient {
 
   private async graphql(
     cookie: string,
-    operation: { id: string; name: string; fieldToggles: Record<string, boolean>; method?: "GET" | "POST" },
+    operation: {
+      id: string;
+      name: string;
+      fieldToggles?: Record<string, boolean>;
+      method?: "GET" | "POST";
+      features?: readonly (keyof typeof X_FEATURES)[];
+    },
     variables: Record<string, unknown>,
     referer: string,
     accountId: string,
@@ -147,7 +178,11 @@ export class XClient {
     const csrf = readCookie(cookie, "ct0");
     if (!csrf) throw new XAuthenticationError("Cookie 中缺少 ct0");
 
-    const parameters = { variables, features: X_FEATURES, fieldToggles: operation.fieldToggles };
+    const relationship = operation.name === X_OPERATIONS.following.name;
+    const features = operation.features
+      ? Object.fromEntries(operation.features.map(key => [key, X_FEATURES[key]]))
+      : X_FEATURES;
+    const parameters = { variables, features, ...(operation.fieldToggles ? { fieldToggles: operation.fieldToggles } : {}) };
     const post = operation.method === "POST";
     const query = new URLSearchParams(Object.entries(parameters).map(([key, value]) => [key, JSON.stringify(value)]));
     const url = `https://x.com/i/api/graphql/${operation.id}/${operation.name}${post ? "" : `?${query}`}`;
@@ -176,6 +211,9 @@ export class XClient {
           accept: "*/*",
         },
       });
+      if (relationship && response.status === 429) {
+        throw new XRelationshipRateLimitError(relationshipRetryAt(response.headers));
+      }
       if (response.status === 401) {
         throw new XAuthenticationError("X 接口拒绝了该 Cookie（401）");
       }
@@ -190,13 +228,17 @@ export class XClient {
         const hint = response.status === 404
           ? "；请核对当前 X 网页的请求标识和浏览器请求头"
           : "";
-        throw new Error(`X 网页请求 ${operation.name} 失败（${response.status}）${hint}`);
+        const error = new Error(`X 网页请求 ${operation.name} 失败（${response.status}）${hint}`);
+        throw relationship ? Object.assign(error, { status: response.status }) : error;
       }
       const payload = await response.json();
       if (hasAuthenticationError(payload)) {
         throw new XAuthenticationError(authenticationErrorMessage(payload));
       }
       const errors = responseErrors(payload);
+      if (relationship && errors.some(error => Number(error.code ?? error.extensions?.code) === 88)) {
+        throw new XRelationshipRateLimitError(relationshipRetryAt(response.headers));
+      }
       if (errors.length) {
         throw new Error(errors[0]?.message || "X 接口返回错误");
       }
@@ -206,6 +248,15 @@ export class XClient {
         : operation.name === X_OPERATIONS.userTweets.name || operation.name === X_OPERATIONS.userReplies.name ? 'posts' : 'profile');
     }, { accountId, operation: operation.name });
   }
+}
+
+function relationshipRetryAt(headers: Headers): number | null {
+  const reset = headers.get('x-rate-limit-reset');
+  const retry = headers.get('retry-after');
+  const resetAt = reset && /^\d+$/.test(reset) ? Number(reset) * 1000 : 0;
+  const retryAt = retry ? /^\d+$/.test(retry) ? Date.now() + Number(retry) * 1000 : Date.parse(retry) : 0;
+  const candidates = [resetAt, retryAt].filter(value => Number.isFinite(value) && value > 0);
+  return candidates.length ? Math.max(...candidates) : null;
 }
 
 export function assertCurrentXCookie(settings: SettingsRepository, accountId: string, expectedCookie: string, expectedEnabled = true): void {

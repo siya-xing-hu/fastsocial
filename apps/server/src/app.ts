@@ -91,12 +91,18 @@ export function createApp(options: AppOptions = {}) {
   const workflowRepository = new WorkflowRepository(database);
   const assistantRepository = new AssistantRepository(database);
   const socialActions = new OutreachXClient(settingsRepository, xRequests, xFetch);
-  const followingService = new FollowingService(new FollowingRepository(database), settingsRepository, socialActions, async (accountId, profile) => {
-    const page = await xClient.fetchTimelinePage(profile.account, undefined, 'posts', accountId);
-    const input = portraitInput(profile.account, page.posts);
-    const result = await matcher.analyze(input);
-    return { summary: result.memory ? memoryText(result.memory) : '', summaryEvidence: input.posts };
-  });
+  const followingService = new FollowingService(
+    new FollowingRepository(database),
+    settingsRepository,
+    socialActions,
+    async (accountId, profile) => {
+      const page = await xClient.fetchTimelinePage(profile.account, undefined, 'posts', accountId);
+      const input = portraitInput(profile.account, page.posts);
+      const result = await matcher.analyze(input);
+      return { summary: result.memory ? memoryText(result.memory) : '', summaryEvidence: input.posts };
+    },
+    (accountId, actorId, cursor) => xClient.fetchFollowingPage(accountId, actorId, cursor),
+  );
   const trackedActions = {
     identity: socialActions.identity.bind(socialActions), home: socialActions.home.bind(socialActions),
     homePage: socialActions.homePage.bind(socialActions),
