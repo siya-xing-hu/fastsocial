@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { setImmediate } from 'node:timers/promises';
-import { XRequestQueue, withXRequestGuard, withQueuedXRequests } from './request-queue.ts';
+import { XRequestQueue, XRequestQueueClosedError, withXRequestGuard, withQueuedXRequests } from './request-queue.ts';
 import { XClient } from './x-client.ts';
 import { OutreachXClient } from '../../outreach/x-client.ts';
 import { openDatabase } from '../../db/database.ts';
@@ -52,10 +52,13 @@ test('shutdown cancels the wait and every queued request without spending quota 
   queue.stop();
   for (const result of await cancelled) {
     assert.equal(result.status, 'rejected');
-    if (result.status === 'rejected') assert.match(result.reason.message, /排队中的 X 请求未发送/);
+    if (result.status === 'rejected') {
+      assert.ok(result.reason instanceof XRequestQueueClosedError);
+      assert.match(result.reason.message, /排队中的 X 请求未发送/);
+    }
   }
   assert.equal(sends, 1); assert.equal(quota, 0);
-  await assert.rejects(queue.run(async () => { sends++; }), /服务正在停止/);
+  await assert.rejects(queue.run(async () => { sends++; }), XRequestQueueClosedError);
 });
 
 test('task reads dispatch immediately while writes share spacing across accounts and recheck credentials and quota', async () => {

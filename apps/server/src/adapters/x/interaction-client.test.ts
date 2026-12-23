@@ -7,6 +7,7 @@ import { AccountRequestLimitError } from '../../configuration/request-limits.ts'
 import { OutreachXClient, parseHomePage, parseHomePosts } from '../../outreach/x-client.ts';
 import { XRequestQueue, withQueuedXRequests } from './request-queue.ts';
 import { parseNotificationsPage, parseRepliesPage, parseLikeState, parseOwnPosts } from './interaction-parser.ts';
+import { getXAccountFailure } from './errors.ts';
 
 const date = 'Tue Dec 01 00:00:00 +0000 2026';
 const tweet = (id: string, authorId = '2', replyToId: string | null = '100', replyToUserId = '1', liked: boolean | undefined = false) => ({
@@ -246,4 +247,66 @@ test('queued likes recheck credentials after waiting and do not consume quota wh
     });
     assert.equal(sends, 1); assert.equal(f.settings.configuration.requestLimits.view(f.account.id).used.like, 1);
   } finally { f.db.close(); }
+});
+
+test('X writes distinguish account errors from target refusals, GraphQL failures and transport errors', async () => {
+  const resetAt = 4_102_444_800_000;
+  const cases = [
+    { response: () => new Response('login expired', { status: 401 }), kind: 'authentication' },
+    { response: () => Response.json({ errors: [{ extensions: { code: '89' } }] }), kind: 'authentication' },
+    { response: () => new Response('rate limited', { status: 429, headers: { 'retry-after': new Date(resetAt).toUTCString() } }), kind: 'rate_limit' },
+    { response: () => Response.json({ errors: [{ code: 88 }] }, { headers: { 'x-rate-limit-reset': String(resetAt / 1000) } }), kind: 'rate_limit' },
+    { response: () => Response.json({ errors: [{ code: 200 }] }, { status: 403 }), kind: undefined },
+    { response: () => new Response('<html>Cloudflare</html>', { status: 403 }), kind: undefined },
+    { response: () => Response.json({ errors: [{ code: 144 }] }, { status: 404 }), kind: undefined },
+    { response: () => Response.json({ errors: [{ code: 226 }] }), kind: undefined },
+    { response: () => Response.json({ errors: [{ message: 'expired Cookie; 429' }] }), kind: undefined },
+    { response: () => { throw new Error('connection reset'); }, kind: undefined },
+  ];
+  for (const scenario of cases) {
+    let sends = 0;
+    const f = fixture(async url => {
+      assert.ok(String(url).endsWith('/FavoriteTweet')); sends++; return scenario.response();
+    });
+    try {
+      await assert.rejects(f.client.like(f.identity, '100'), error => {
+        const failure = getXAccountFailure(error);
+        assert.equal(failure?.kind, scenario.kind);
+        if (failure) assert.equal(failure.writeResultUncertain, false);
+        if (failure?.kind === 'rate_limit') assert.equal(failure.retryAt, resetAt);
+        return true;
+      });
+      assert.equal(sends, 1);
+      assert.equal(f.settings.getX().cookies[0]?.status === 'invalid', scenario.kind === 'authentication');
+      assert.equal(f.settings.configuration.requestLimits.view(f.account.id).used.like, 1);
+    } finally { f.db.close(); }
+  }
+});
+
+test('account errors during post-follow confirmation retain the uncertain sent-write boundary', async () => {
+  const resetAt = 4_102_444_800_000;
+  for (const mode of ['authentication', 'rate_limit', 'local_quota'] as const) {
+    let writes = 0, reads = 0;
+    const f = fixture(async url => {
+      if (String(url).endsWith('/friendships/create.json')) {
+        writes++; return Response.json({ id_str: '2', following: false });
+      }
+      assert.ok(String(url).includes('/UserByRestId?')); reads++;
+      return mode === 'authentication' ? new Response('login expired', { status: 401 })
+        : new Response('rate limited', { status: 429, headers: { 'x-rate-limit-reset': String(resetAt / 1000) } });
+    }, { ...DEFAULT_ACCOUNT_DAILY_LIMITS, profile: mode === 'local_quota' ? 0 : 10 });
+    try {
+      await assert.rejects(f.client.follow(f.identity, '2'), error => {
+        assert.ok(error instanceof Error); assert.match(error.message, /关注请求已发送/);
+        assert.ok(!(error instanceof AccountRequestLimitError), 'a sent follow is not an unsent local quota refusal');
+        const failure = getXAccountFailure(error);
+        assert.equal(failure?.kind, mode === 'authentication' ? 'authentication' : 'rate_limit');
+        assert.equal(failure?.writeResultUncertain, true);
+        if (failure?.kind === 'rate_limit') assert.equal(failure.retryAt,
+          mode === 'local_quota' ? Date.parse(f.settings.configuration.requestLimits.view(f.account.id).resetsAt) : resetAt);
+        return true;
+      });
+      assert.equal(writes, 1); assert.equal(reads, mode === 'local_quota' ? 0 : 1);
+    } finally { f.db.close(); }
+  }
 });

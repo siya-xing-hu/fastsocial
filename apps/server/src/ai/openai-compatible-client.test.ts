@@ -46,7 +46,39 @@ test("OpenAI client sends a compatible completion request", async () => {
   assert.equal(await client.complete(input), "world");
   assert.equal(body?.model, "model");
   assert.equal(body?.stream, true);
+  assert.equal(Object.hasOwn(body!, 'max_tokens'), false);
+  assert.equal(Object.hasOwn(body!, 'max_completion_tokens'), false);
   assert.deepEqual(body?.messages, input.messages);
+});
+
+test('Chat Completions sends output budgets with max_completion_tokens for complete and stream', async () => {
+  for (const apiFormat of [undefined, 'openai'] as const) {
+    for (const name of ['model', 'provider/model-alias']) {
+      let calls = 0;
+      const client = new OpenAICompatibleClient(async (url, init) => {
+        assert.equal(url, service.endpoint);
+        calls++;
+        const body = JSON.parse(String(init?.body));
+        if (Object.hasOwn(body, 'max_tokens')) {
+          return Response.json({ error: {
+            message: "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.",
+            type: 'invalid_request_error', param: 'max_tokens', code: 'unsupported_parameter',
+          } }, { status: 400 });
+        }
+        assert.equal(body.max_completion_tokens, 6000);
+        assert.equal(Object.hasOwn(body, 'max_output_tokens'), false);
+        assert.equal(body.temperature, 1);
+        return openAIStream('OK');
+      });
+      const request = { ...input, service: { ...service, apiFormat }, model: { name }, maxOutputTokens: 6000 };
+      assert.equal(await client.complete(request), 'OK');
+      assert.equal(calls, 1);
+      let content = '';
+      await client.stream(request, chunk => { content += chunk; });
+      assert.equal(content, 'OK');
+      assert.equal(calls, 2);
+    }
+  }
 });
 
 test("OpenAI client parses SSE chunks and surfaces upstream errors", async () => {
@@ -86,6 +118,7 @@ test("Anthropic client lifts system messages and parses content blocks", async (
   assert.equal(await client.complete(anthropicInput), "hello world");
   assert.equal(body?.model, "model");
   assert.equal(body?.max_tokens, 1024);
+  assert.equal(Object.hasOwn(body!, 'max_completion_tokens'), false);
   assert.equal(body?.stream, true);
   assert.equal(body?.system, "Follow the rules.\n\nBe concise.");
   assert.deepEqual(body?.messages, [{ role: "user", content: "hello" }]);
@@ -151,13 +184,30 @@ test('completion refuses truncated output instead of treating it as a completed 
   await assert.rejects(client.complete({ service: { id: 's', name: 's', endpoint: 'https://example.com/chat', apiKey: 'test', enabled: true, models: [] }, model: { name: 'test' }, messages: [] }), /截断/);
 });
 
-test('Kimi 2.6 uses its required temperature without changing other models', async () => {
-  for (const [model, temperature] of [['kimi-2.6', 1], ['glm-5.3', 0.2]] as const) {
-    const client = new OpenAICompatibleClient(async (_url, init) => {
-      assert.equal(JSON.parse(String(init?.body)).temperature, temperature);
-      return openAIStream('OK');
-    });
-    assert.equal(await client.complete({ ...input, model: { name: model } }), 'OK');
+test('complete and stream use temperature 1 for models and gateway aliases', async () => {
+  for (const apiFormat of [undefined, 'openai', 'anthropic'] as const) {
+    for (const model of ['model', 'kimi-2.6', 'provider/kimi-2.6', 'glm-5.3']) {
+      let calls = 0;
+      const client = new OpenAICompatibleClient(async (_url, init) => {
+        calls++;
+        const body = JSON.parse(String(init?.body));
+        if (body.temperature !== undefined && body.temperature !== 1) {
+          return Response.json({ error: {
+            message: "Unsupported value: 'temperature' does not support 0.2 with this model. Only the default (1) value is supported.",
+            type: 'invalid_request_error', param: 'temperature', code: 'unsupported_value',
+          } }, { status: 400 });
+        }
+        assert.equal(body.temperature, 1);
+        return apiFormat === 'anthropic' ? anthropicStream('OK') : openAIStream('OK');
+      });
+      const request = { ...input, service: { ...service, apiFormat }, model: { name: model } };
+      assert.equal(await client.complete(request), 'OK');
+      assert.equal(calls, 1);
+      let content = '';
+      await client.stream(request, chunk => { content += chunk; });
+      assert.equal(content, 'OK');
+      assert.equal(calls, 2);
+    }
   }
 });
 
@@ -171,7 +221,11 @@ test('truncated completions retry once with a larger budget and discard the part
       return apiFormat === 'openai' ? openAIStream('complete') : anthropicStream('complete');
     });
     assert.equal(await client.complete({ ...input, service: { ...service, apiFormat }, maxOutputTokens: 6000 }), 'complete');
-    assert.deepEqual(bodies.map(body => body.max_tokens), [6000, 12000]);
+    const tokenField = apiFormat === 'openai' ? 'max_completion_tokens' : 'max_tokens';
+    const otherField = apiFormat === 'openai' ? 'max_tokens' : 'max_completion_tokens';
+    assert.deepEqual(bodies.map(body => body[tokenField]), [6000, 12000]);
+    assert.ok(bodies.every(body => !Object.hasOwn(body, otherField)));
+    assert.ok(bodies.every(body => body.temperature === 1));
     assert.deepEqual(bodies[0].messages, bodies[1].messages);
   }
 });
@@ -198,7 +252,9 @@ test('provider-default truncation uses reported token usage when increasing the 
   const client = new OpenAICompatibleClient(async (_url, init) => {
     calls++;
     if (calls === 1) return openAIStream('', 'length', 8192);
-    assert.equal(JSON.parse(String(init?.body)).max_tokens, 16384);
+    const body = JSON.parse(String(init?.body));
+    assert.equal(body.max_completion_tokens, 16384);
+    assert.equal(Object.hasOwn(body, 'max_tokens'), false);
     return openAIStream('OK');
   });
   assert.equal(await client.complete(input), 'OK');

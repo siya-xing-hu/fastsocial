@@ -16,7 +16,7 @@
         <div class="flex items-center gap-2"><kbd class="text-xs text-slate-400">⌥ ⇧ F</kbd><ActionButton action="settings" label="打开设置" @click="openOptions" /></div>
       </div>
 
-      <div class="mt-3 flex items-center justify-between gap-2"><span class="text-sm text-slate-700">聊天助手 <kbd class="ml-1 text-xs text-slate-400">⌥ ⇧ S</kbd></span><ActionButton action="chat" label="打开聊天助手" @click="openAssistant" /></div>
+      <div class="mt-3 flex items-center justify-between gap-2"><span class="text-sm text-slate-700">聊天助手 <kbd class="ml-1 text-xs text-slate-400">⌥ ⇧ S</kbd></span><ActionButton action="chat" label="打开聊天助手" :disabled="!assistantReady" @click="openAssistant" /></div>
       <p v-if="assistantError" class="mt-2 text-xs text-red-600">{{ assistantError }}</p>
       <div class="mt-3 rounded-xl bg-gray-100">
         <div class="flex items-center h-11 pl-4">
@@ -69,16 +69,29 @@ import ToggleSwitch from "../../components/ui/ToggleSwitch.vue";
 import { requestLocalService } from "../../common/local-service";
 import { config, initConfig, onInput, TranslateChannelEnum } from "../../common/storage-config";
 import { confirmOperation } from '../../components/ui/confirm-operation';
-import { openAssistantPanel } from "../../assistant/open-panel";
+import { configureAssistantPanel, isAssistantTab, openAssistantPanel } from "../../assistant/open-panel";
 
 const serviceOnline = ref(false);
 const assistantError = ref('');
+const assistantReady = ref(false);
+let assistantTab: chrome.tabs.Tab | undefined;
 async function changeAutoTranslate(enabled: boolean) {
   if (enabled && config.value.basic.translateProvider === TranslateChannelEnum.AI && !await confirmOperation({title: '确认启用 AI 自动翻译', message: '启用后，将自动读取页面文本并调用 AI 翻译，持续消耗 AI 用量。是否继续？'})) return;
   config.value.basic.autoTranslate = enabled; onInput();
 }
 function openAssistant() {
-  openAssistantPanel('open').then(() => window.close()).catch(error => { assistantError.value = error.message; });
+  assistantError.value = '';
+  openAssistantPanel(assistantTab).then(() => window.close()).catch(error => { assistantError.value = error.message; });
+}
+
+async function prepareAssistant() {
+  try {
+    [assistantTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (assistantTab?.id !== undefined && isAssistantTab(assistantTab.url)) await configureAssistantPanel(assistantTab);
+    assistantReady.value = true;
+  } catch {
+    assistantError.value = '无法准备聊天侧栏，请刷新 X 页面后重试。';
+  }
 }
 
 function openOptions() {
@@ -98,6 +111,7 @@ onMounted(() => {
   void Promise.allSettled([
     initConfig(),
     checkServiceStatus(),
+    prepareAssistant(),
   ]);
 });
 </script>

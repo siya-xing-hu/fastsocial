@@ -16,6 +16,7 @@ import type { TelegramNotifier } from '../telegram/telegram-notifier.ts';
 import { FollowingRepository } from '../following/repository.ts';
 import { FollowingService } from '../following/service.ts';
 import { XRequestQueue } from '../adapters/x/request-queue.ts';
+import { parseLikeState } from '../adapters/x/interaction-parser.ts';
 
 const item = (id: string, userId = '2', extra: Partial<SocialPost> = {}): OutreachPost => ({
   post: { id, platform: 'x', author: 'author', text: `Post ${id}`, type: 'post',
@@ -29,8 +30,8 @@ function fixture() {
   const other = settings.configuration.saveAccount({ name: 'Other', username: 'other', cookie: 'auth_token=mock-other; ct0=mock-other; twid=u%3D3' });
   const state = {
     entries: [item('100')], homeReads: 0, aiReads: 0, randomReads: 0, random: 0.1,
-    likes: [] as string[], likeReads: [] as string[], liked: new Set<string>(), loseLikeResponse: false,
-    notifications: [] as string[], notificationAttempts: [] as string[], failNotification: '',
+    likes: [] as string[], likeReads: [] as string[], liked: new Set<string>(),
+    notifications: [] as string[],
   };
   const deps: ConstructorParameters<typeof WorkflowService>[0] = {
     repository: repo, settings,
@@ -40,7 +41,6 @@ function fixture() {
       likeState: async (identity, id) => { const key = `${identity.actorId}:${id}`; state.likeReads.push(key); return state.liked.has(key); },
       like: async (identity, id) => {
         const key = `${identity.actorId}:${id}`; state.likes.push(key); state.liked.add(key);
-        if (state.loseLikeResponse) throw new Error('mock response lost after X accepted the like');
       },
       follow: async () => { throw new Error('unexpected follow'); },
       reply: async () => { throw new Error('unexpected reply'); },
@@ -49,11 +49,7 @@ function fixture() {
     timeline: async () => { throw new Error('unexpected user timeline'); }, userId: async () => '2',
     evaluateBatch: async (_condition, posts) => { state.aiReads++; return posts.map(post => ({ postId: post.id, matched: true, message: 'matched' })); },
     generate: async () => { throw new Error('unexpected generation'); },
-    notify: async (_content, post) => {
-      state.notificationAttempts.push(post.id);
-      if (post.id === state.failNotification) throw new Error('mock notification failed');
-      state.notifications.push(post.id);
-    },
+    notify: async (_content, post) => { state.notifications.push(post.id); },
     random: () => { state.randomReads++; return state.random; },
   };
   const input: WorkflowInput = { name: 'Like workflow', accountId: actor.id, source: 'home', usernames: [],
@@ -67,6 +63,19 @@ async function retry(service: WorkflowService, workflowId: string, confirmUncert
     recordIds: plan.records.map(record => record.id), restoreEnabled: plan.restoreEnabled, confirmUncertain }));
   await service.run(workflowId);
 }
+
+function replyQuota(h: ReturnType<typeof fixture>, blockedPost: string) {
+  const state = { limited: true, sent: [] as string[] };
+  h.deps.x.reply = async (_identity, postId) => {
+    if (state.limited && postId === blockedPost)
+      throw new AccountRequestLimitError('Actor', 'reply', 1, 1, '2099-01-01T00:00:00Z');
+    state.sent.push(postId);
+    return '900';
+  };
+  return state;
+}
+
+const fixedReply = { type: 'reply', mode: 'text', text: 'Mock reply' } as const;
 
 function userListener(h: ReturnType<typeof fixture>, forbidAI: boolean) {
   const accounts = new AccountRepository(h.db), reads = { profile: 0, pages: 0, ai: 0 };
@@ -195,17 +204,18 @@ test('a like-only round with no selected actions is skipped and the next round m
 
 for (const legacyCounts of [false, true]) test(`skipped and completed record counts survive retry without duplication (${legacyCounts ? 'legacy missing counters' : 'current snapshot'})`, async () => {
   const h = fixture(); h.state.entries = [item('100'), item('101'), item('102')]; h.state.liked.add('1:100');
+  let limited = true;
   const originalLike = h.deps.x.like!;
   h.deps.x.like = async (...args) => {
+    if (limited && args[1] === '102') throw new AccountRequestLimitError('Actor', 'like', 1, 1, '2099-01-01T00:00:00Z');
     await originalLike(...args);
-    if (args[1] === '102') throw new Error('mock accepted like with lost response');
   };
   let service = new WorkflowService(h.deps);
   const w = h.repo.save({ ...h.input, aiFilterEnabled: false, condition: '' });
   try {
     await service.run(w.id);
     const runId = service.runs()[0]!.id;
-    assert.deepEqual([service.runs()[0]?.status, service.runs()[0]?.completed, service.runs()[0]?.skipped], ['failed', 1, 1]);
+    assert.deepEqual([service.runs()[0]?.status, service.runs()[0]?.completed, service.runs()[0]?.skipped], ['limited', 1, 1]);
     await service.stop();
     if (legacyCounts) {
       const checkpoint = h.repo.checkpoint(w.id)!;
@@ -213,12 +223,13 @@ for (const legacyCounts of [false, true]) test(`skipped and completed record cou
       delete checkpoint.progress!.skipped;
       h.repo.saveCheckpoint(checkpoint);
     }
-    service = new WorkflowService(h.deps);
+    service = new WorkflowService(h.deps); limited = false;
+    h.state.liked.add('1:102'); // The user liked the blocked post before recovery.
     assert.deepEqual([service.runs()[0]?.completed, service.runs()[0]?.skipped], [1, 1]);
     await retry(service, w.id);
     assert.equal(service.runs()[0]?.id, runId);
     assert.deepEqual([service.runs()[0]?.status, service.runs()[0]?.completed, service.runs()[0]?.skipped], ['done', 1, 2]);
-    assert.deepEqual(h.state.likes, ['1:101', '1:102']); assert.equal(h.state.homeReads, 1);
+    assert.deepEqual(h.state.likes, ['1:101']); assert.equal(h.state.homeReads, 1);
     assert.equal(h.repo.records(w.id).filter(record => record.status === 'skipped').length, 2);
     await service.stop(); service = new WorkflowService(h.deps);
     assert.deepEqual([service.runs()[0]?.completed, service.runs()[0]?.skipped], [1, 2]);
@@ -328,33 +339,38 @@ test(`historical ${status} ${type} cannot be resent by starting a fresh round`, 
   try {
     await service.run(w.id);
     assert.deepEqual(replies, []); assert.deepEqual(h.state.notifications, []);
-    assert.equal(service.runs()[0]?.status, 'failed');
-    assert.match(service.runs()[0]?.error ?? '', /确认|核对|不确定/);
+    assert.equal(service.runs()[0]?.status, 'done');
+    assert.equal(service.runs()[0]?.skipped, 1);
+    const current = h.repo.records(w.id).find(record => record.id !== 'ambiguous-old-round')!;
+    assert.equal(current.status, 'skipped');
+    assert.equal(current.actions[0]?.status, 'skipped');
+    assert.match(current.actions[0]?.result ?? '', /确认|核对|不确定/);
     await service.run(w.id);
     assert.deepEqual(replies, []); assert.deepEqual(h.state.notifications, []);
   } finally { await service.stop(); h.db.close(); }
 });
 
 for (const aiFilterEnabled of [undefined, false]) test(`restart retains sampled likes and completed actions with AI ${aiFilterEnabled === false ? 'disabled' : 'enabled by default'}`, async () => {
-  const h = fixture(); h.state.entries.push(item('101')); h.state.failNotification = '101';
+  const h = fixture(); h.state.entries.push(item('101'));
+  const replies = replyQuota(h, '101');
   const draws = [0.1, 0.9];
   h.deps.random = () => { h.state.randomReads++; return draws.shift() ?? 0.1; };
   let service = new WorkflowService(h.deps);
   const w = h.repo.save({ ...h.input, aiFilterEnabled, condition: aiFilterEnabled === false ? '' : h.input.condition,
-    actions: [{ type: 'like', probability: 50 }, { type: 'notify', content: '' }] });
+    actions: [{ type: 'like', probability: 50 }, fixedReply, { type: 'notify', content: '' }] });
   try {
     await service.run(w.id);
     const original = service.runs()[0]!;
-    assert.equal(original.status, 'failed'); assert.equal(h.state.randomReads, 2);
+    assert.equal(original.status, 'limited'); assert.equal(h.state.randomReads, 2);
     assert.deepEqual(h.state.likes, ['1:100']); assert.deepEqual(h.state.notifications, ['100']);
-    assert.deepEqual(h.repo.records(w.id).find(record => record.post.id === '101')?.actions.map(action => action.status), ['skipped', 'uncertain']);
-    await service.stop(); service = new WorkflowService(h.deps); h.state.failNotification = '';
-    await retry(service, w.id, true);
+    assert.deepEqual(h.repo.records(w.id).find(record => record.post.id === '101')?.actions.map(action => action.status), ['skipped', 'pending', 'pending']);
+    await service.stop(); service = new WorkflowService(h.deps); replies.limited = false;
+    await retry(service, w.id);
     assert.deepEqual([service.runs()[0]?.id, service.runs()[0]?.status, service.runs()[0]?.completed], [original.id, 'done', 2]);
     assert.equal(h.state.randomReads, 2); assert.equal(h.state.homeReads, 1); assert.equal(h.state.aiReads, aiFilterEnabled === false ? 0 : 1);
     assert.deepEqual(h.state.likes, ['1:100']); assert.deepEqual(h.state.notifications, ['100', '101']);
-    assert.deepEqual(h.state.notificationAttempts, ['100', '101', '101']);
-    assert.deepEqual(h.repo.records(w.id).find(record => record.post.id === '101')?.actions.map(action => action.status), ['skipped', 'done']);
+    assert.deepEqual(replies.sent, ['100', '101']);
+    assert.deepEqual(h.repo.records(w.id).find(record => record.post.id === '101')?.actions.map(action => action.status), ['skipped', 'done', 'done']);
   } finally { await service.stop(); h.db.close(); }
 });
 
@@ -413,20 +429,21 @@ for (const source of ['home', 'user'] as const) test(`legacy ${source} configura
   } finally { await service.stop(); h.db.close(); }
 });
 
-test('disabled user AI filtering restores a failed round without refetching or generating a portrait', async () => {
-  const h = fixture(); h.state.entries.push(item('101')); h.state.failNotification = '101';
+test('disabled user AI filtering restores a quota-limited round without refetching or generating a portrait', async () => {
+  const h = fixture(); h.state.entries.push(item('101'));
+  const replies = replyQuota(h, '101');
   const listener = userListener(h, true);
   let service = new WorkflowService(h.deps);
   const w = h.repo.save({ ...h.input, source: 'user', usernames: ['author'], aiFilterEnabled: false, condition: '',
-    actions: [{ type: 'like', probability: 100 }, { type: 'notify', content: '' }] });
+    actions: [{ type: 'like', probability: 100 }, fixedReply, { type: 'notify', content: '' }] });
   try {
     await service.run(w.id);
     const initial = service.runs()[0]!;
-    assert.equal(initial.status, 'failed'); assert.equal(h.repo.get(w.id)?.lastSeenPostId, null);
+    assert.equal(initial.status, 'limited'); assert.equal(h.repo.get(w.id)?.lastSeenPostId, null);
     assert.deepEqual(h.state.likes, ['1:100', '1:101']); assert.equal(listener.reads.ai, 0);
     const reads = { ...listener.reads };
-    await service.stop(); service = new WorkflowService(h.deps); h.state.failNotification = '';
-    await retry(service, w.id, true);
+    await service.stop(); service = new WorkflowService(h.deps); replies.limited = false;
+    await retry(service, w.id);
     assert.equal(service.runs()[0]?.id, initial.id); assert.equal(service.runs()[0]?.status, 'done');
     assert.deepEqual(listener.reads, reads); assert.deepEqual(h.state.likes, ['1:100', '1:101']);
     assert.deepEqual(h.state.notifications, ['100', '101']); assert.equal(listener.accounts.profile('2'), null);
@@ -484,22 +501,58 @@ test('concurrent workflows for one actor claim the same like once and both conti
   } finally { release.resolve(); await service.stop(); h.db.close(); }
 });
 
-test('a lost like response is reconciled after restart without resending the successful mutation', async () => {
-  const h = fixture(); h.state.loseLikeResponse = true;
+test('a lost like response leaves a durable no-resend claim and lets other actions finish', async () => {
+  const h = fixture(); h.state.entries.push(item('101'));
+  const originalLike = h.deps.x.like!;
+  h.deps.x.like = async (...args) => {
+    await originalLike(...args);
+    if (args[1] === '100') throw new Error('mock response lost after X accepted the like');
+  };
   let service = new WorkflowService(h.deps);
-  const w = h.repo.save(h.input);
+  const w = h.repo.save({ ...h.input, actions: [{ type: 'like', probability: 100 }, { type: 'notify', content: '' }] });
   try {
     await service.run(w.id);
-    assert.equal(service.runs()[0]?.status, 'failed'); assert.equal(h.repo.likeState('1', '100'), 'uncertain');
-    assert.equal(h.repo.records(w.id)[0]?.actions[0]?.status, 'uncertain'); assert.deepEqual(h.state.likes, ['1:100']);
+    const original = service.runs()[0]!;
+    assert.equal(original.status, 'done'); assert.equal(original.completed, 2);
+    assert.equal(h.repo.likeState('1', '100'), 'uncertain');
+    const record = h.repo.records(w.id).find(r => r.post.id === '100')!;
+    assert.equal(record.status, 'done');
+    assert.deepEqual(record.actions.map(action => action.status), ['skipped', 'done']);
+    assert.match(record.actions[0]?.result ?? '', /mock response lost/);
+    assert.deepEqual(h.state.likes, ['1:100', '1:101']);
+    assert.deepEqual(h.state.notifications, ['100', '101']);
+
     await service.stop(); service = new WorkflowService(h.deps);
-    await retry(service, w.id);
-    assert.equal(service.runs()[0]?.status, 'done'); assert.equal(h.repo.likeState('1', '100'), 'done');
-    assert.deepEqual(h.state.likes, ['1:100']); assert.deepEqual(h.state.likeReads, ['1:100', '1:100']);
-    assert.equal(h.state.homeReads, 1); assert.equal(h.state.aiReads, 1);
-    assert.equal(h.repo.records(w.id)[0]?.actions[0]?.status, 'skipped');
-    assert.equal(h.repo.records(w.id)[0]?.status, 'skipped');
-    assert.equal(service.runs()[0]?.completed, 0); assert.equal(service.runs()[0]?.skipped, 1);
+    await service.run(w.id);
+    assert.notEqual(service.runs()[0]?.id, original.id);
+    assert.equal(service.runs()[0]?.status, 'done'); assert.equal(h.repo.likeState('1', '100'), 'uncertain');
+    assert.deepEqual(h.state.likes, ['1:100', '1:101']);
+    assert.deepEqual(h.state.likeReads, ['1:100', '1:101']);
+    assert.deepEqual(h.state.notifications, ['100', '101']);
+    assert.equal(h.state.homeReads, 2); assert.equal(h.state.aiReads, 2);
+    assert.equal(service.runs()[0]?.completed, 0); assert.equal(service.runs()[0]?.skipped, 2);
+  } finally { await service.stop(); h.db.close(); }
+});
+
+test('missing explicit like state skips the write and continues the same post and later posts', async () => {
+  const h = fixture(); h.state.entries.push(item('101'));
+  const originalLikeState = h.deps.x.likeState!;
+  h.deps.x.likeState = async (identity, postId) => postId === '100'
+    ? parseLikeState({ data: { threaded_conversation_with_injections_v2: { instructions: [] } } }, postId)
+    : originalLikeState(identity, postId);
+  const service = new WorkflowService(h.deps);
+  const w = h.repo.save({ ...h.input, actions: [{ type: 'like', probability: 100 }, { type: 'notify', content: '' }] });
+  try {
+    await service.run(w.id);
+    assert.equal(h.repo.get(w.id)?.enabled, true);
+    assert.deepEqual([service.runs()[0]?.status, service.runs()[0]?.completed, service.runs()[0]?.skipped], ['done', 2, 0]);
+    assert.equal(h.repo.likeState('1', '100'), undefined);
+    assert.deepEqual(h.state.likes, ['1:101']);
+    assert.deepEqual(h.state.notifications, ['100', '101']);
+    const record = h.repo.records(w.id).find(r => r.post.id === '100')!;
+    assert.equal(record.status, 'done');
+    assert.deepEqual(record.actions.map(action => action.status), ['skipped', 'done']);
+    assert.match(record.actions[0]?.result ?? '', /明确点赞状态/);
   } finally { await service.stop(); h.db.close(); }
 });
 
@@ -516,27 +569,30 @@ test('another actor may independently like the same Post', async () => {
 
 test('notification rounds ignore historical cursors while action retry reuses the saved latest queue', async () => {
   const h = fixture(), cursors: (string | undefined)[] = [];
-  h.state.failNotification = '100';
+  const replies = replyQuota(h, '100');
   h.deps.x.notificationsPage = async (identity, cursor) => {
     assert.equal(identity.actorId, '1'); cursors.push(cursor);
     return { items: cursor ? [] : [item('100', '2', { type: 'reply', replyToId: '90' })], nextCursor: String(Number(cursor ?? 0) + 1) };
   };
   let service = new WorkflowService(h.deps);
-  const w = h.repo.save({ ...h.input, source: 'notifications', maxPages: 5, actions: [{ type: 'like', probability: 100 }, { type: 'notify', content: '' }] });
+  const w = h.repo.save({ ...h.input, source: 'notifications', maxPages: 5,
+    actions: [{ type: 'like', probability: 100 }, fixedReply, { type: 'notify', content: '' }] });
   const originalScan = { source: 'notifications' as const, actorId: '1', cursor: '10' };
   h.repo.write({ ...w, interactionScan: originalScan });
   try {
     await service.run(w.id);
-    assert.equal(service.runs()[0]?.status, 'failed'); assert.deepEqual(cursors, [undefined, '1', '2', '3', '4']);
+    assert.equal(service.runs()[0]?.status, 'limited'); assert.deepEqual(cursors, [undefined, '1', '2', '3', '4']);
     assert.deepEqual(h.state.likes, ['1:100']); assert.equal(h.state.aiReads, 1);
-    await service.stop(); service = new WorkflowService(h.deps); h.state.failNotification = '';
-    await retry(service, w.id, true);
+    await service.stop(); service = new WorkflowService(h.deps); replies.limited = false;
+    await retry(service, w.id);
     assert.equal(service.runs()[0]?.status, 'done'); assert.equal(cursors.length, 5); assert.equal(h.state.aiReads, 1);
     assert.deepEqual(h.state.likes, ['1:100']); assert.deepEqual(h.state.notifications, ['100']);
+    assert.deepEqual(replies.sent, ['100']);
     assert.equal(h.repo.get(w.id)?.interactionScan, null);
     await service.run(w.id);
     assert.deepEqual(cursors.slice(5), [undefined, '1', '2', '3', '4']);
     assert.deepEqual(h.state.likes, ['1:100']); assert.deepEqual(h.state.notifications, ['100']);
+    assert.deepEqual(replies.sent, ['100']);
     assert.equal(service.runs()[0]?.completed, 0); assert.equal(service.runs()[0]?.skipped, 1);
   } finally { await service.stop(); h.db.close(); }
 });
@@ -646,17 +702,17 @@ test('only explicitly disabled AI filtering accepts an empty condition and the f
 });
 
 test('AI filtering signatures preserve legacy enabled rules and reject resume after changing the mode', async () => {
-  const h = fixture(); h.state.failNotification = '100';
+  const h = fixture(), replies = replyQuota(h, '100');
   const service = new WorkflowService(h.deps);
-  const w = h.repo.save({ ...h.input, actions: [{ type: 'notify', content: '' }] });
+  const w = h.repo.save({ ...h.input, actions: [fixedReply, { type: 'notify', content: '' }] });
   try {
     assert.equal(workflowConfiguration(w), workflowConfiguration({ ...w, aiFilterEnabled: true }));
     assert.notEqual(workflowConfiguration(w), workflowConfiguration({ ...w, aiFilterEnabled: false }));
     await service.run(w.id);
-    assert.equal(service.runs()[0]?.status, 'failed'); assert.equal(service.retryPlan(w.id).analysisComplete, true);
+    assert.equal(service.runs()[0]?.status, 'limited'); assert.equal(service.retryPlan(w.id).analysisComplete, true);
     h.repo.save({ ...h.repo.get(w.id)!, aiFilterEnabled: false }, w.id);
     assert.throws(() => service.retryPlan(w.id), /编排已修改/);
-    assert.equal(h.state.notificationAttempts.length, 1);
+    assert.deepEqual(replies.sent, []); assert.deepEqual(h.state.notifications, []);
   } finally { await service.stop(); h.db.close(); }
 });
 
@@ -746,23 +802,32 @@ test('a follow-only workflow remains skipped rather than completed when its sole
   } finally { await service.stop(); h.db.close(); }
 });
 
-test('reconciling an uncertain follow as already applied continues the saved like without a second follow or linked reply', async () => {
+test('reconciling a follow interrupted by shutdown continues the saved like without a second follow or linked reply', async () => {
   const h = fixture(); let followWrites = 0, verifications = 0;
-  h.deps.x.follow = async () => { followWrites++; throw new Error('mock response lost after follow was accepted'); };
+  const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  h.deps.x.follow = async () => {
+    followWrites++; entered.resolve();
+    await release.promise;
+    return { following: true, followedBy: false, created: true };
+  };
   h.deps.x.retryFollow = async () => { verifications++; return { following: true, followedBy: false, created: false, skipScope: 'follow' }; };
   h.deps.generateReply = async () => { throw new Error('a verified older follow does not authorize reply generation'); };
   let service = new WorkflowService(h.deps);
   const w = h.repo.save({ ...h.input, actions: alreadyFollowedOrders[2]!.actions });
   try {
-    await service.run(w.id);
-    assert.equal(service.runs()[0]?.status, 'failed'); assert.equal(h.state.likes.length, 0);
-    await service.stop(); service = new WorkflowService(h.deps);
+    const running = service.run(w.id);
+    await entered.promise;
+    const stopping = service.stop();
+    release.resolve();
+    await Promise.all([running, stopping]);
+    assert.equal(service.runs()[0]?.status, 'cancelled'); assert.equal(h.state.likes.length, 0);
+    service = new WorkflowService(h.deps);
     await retry(service, w.id);
     assert.equal(service.runs()[0]?.status, 'done'); assert.equal(followWrites, 1); assert.equal(verifications, 1);
     assert.deepEqual(h.state.likes, ['1:100']); assert.deepEqual(h.state.notifications, ['100']);
     assert.equal(h.state.homeReads, 1); assert.equal(h.state.aiReads, 1);
     assert.deepEqual(h.repo.records(w.id)[0]?.actions.map(step => step.status), ['skipped', 'skipped', 'done', 'done']);
-  } finally { await service.stop(); h.db.close(); }
+  } finally { release.resolve(); await service.stop(); h.db.close(); }
 });
 
 test('one new follow among two posts by an author authorizes one reply while both posts receive likes', async () => {
@@ -875,23 +940,24 @@ for (const failure of ['network', 'repeated_cursor'] as const) test(`a home seco
 
 test('home action retry reuses the complete saved multi-page queue and does not reread or repeat completed actions', async () => {
   const h = fixture(), cursors: (string | undefined)[] = [];
-  h.state.failNotification = '101';
+  const replies = replyQuota(h, '101');
   h.deps.x.homePage = async (_identity, cursor) => {
     cursors.push(cursor);
     return cursor ? { items: [item('100'), item('101')], nextCursor: null } : { items: [item('100')], nextCursor: 'next' };
   };
   let service = new WorkflowService(h.deps);
-  const w = h.repo.save({ ...h.input, maxPages: 2, actions: [{ type: 'like', probability: 100 }, { type: 'notify', content: '' }] });
+  const w = h.repo.save({ ...h.input, maxPages: 2, actions: [{ type: 'like', probability: 100 }, fixedReply, { type: 'notify', content: '' }] });
   try {
     await service.run(w.id);
     const original = service.runs()[0]!;
-    assert.equal(original.status, 'failed'); assert.deepEqual(h.state.likes, ['1:100', '1:101']);
+    assert.equal(original.status, 'limited'); assert.deepEqual(h.state.likes, ['1:100', '1:101']);
     assert.deepEqual(h.state.notifications, ['100']); assert.equal(h.repo.checkpoint(w.id)?.recordIds.length, 2);
-    await service.stop(); service = new WorkflowService(h.deps); h.state.failNotification = '';
-    await retry(service, w.id, true);
+    await service.stop(); service = new WorkflowService(h.deps); replies.limited = false;
+    await retry(service, w.id);
     assert.equal(service.runs()[0]?.id, original.id); assert.equal(service.runs()[0]?.completed, 2);
     assert.deepEqual(cursors, [undefined, 'next']); assert.equal(h.state.aiReads, 1);
     assert.deepEqual(h.state.likes, ['1:100', '1:101']); assert.deepEqual(h.state.notifications, ['100', '101']);
+    assert.deepEqual(replies.sent, ['100', '101']);
   } finally { await service.stop(); h.db.close(); }
 });
 

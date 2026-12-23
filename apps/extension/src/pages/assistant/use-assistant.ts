@@ -8,9 +8,11 @@ import { ConversationStore, conversationHasContent, conversationTitle, conversat
 import { freezePostTemplateSelection, showPostTemplateSelection, validatePostTemplateSelection } from '../../assistant/post-template-selection';
 import { commandKey, skillQuery } from "../../assistant/skill-commands";
 import { confirmOperation } from '../../components/ui/confirm-operation';
+import { assistantSourceTabId, isAssistantTab } from '../../assistant/open-panel';
 
 export function useAssistant() {
-  let store = new ConversationStore(chrome.storage.local);
+  const ownerTabId = assistantSourceTabId(location.search);
+  const store = new ConversationStore(chrome.storage.local, ownerTabId);
   const client = new LocalServiceClient();
   const current = ref<Conversation>(newConversation()), conversations = ref<Conversation[]>([]);
   const context = ref<AssistantContext | null>(null), catalog = ref<AssistantCatalog | null>(null);
@@ -19,7 +21,7 @@ export function useAssistant() {
   const inputElement = ref<HTMLTextAreaElement>(), chatArea = ref<HTMLElement>();
   const selectedCommand = ref(0), caret = ref(0), menuDismissed = ref(false);
   const runningSkill = ref<SkillKey>();
-  let windowId: number | undefined, ownerTabId: number | undefined, readVersion = 0, catalogVersion = 0, disposed = false;
+  let readVersion = 0, catalogVersion = 0, disposed = false;
   let draftTimer: ReturnType<typeof setTimeout> | undefined;
   let accountQueue = Promise.resolve(), accountInitialized = false;
   const messageOf = (e: unknown) => e instanceof Error ? e.message : String(e);
@@ -106,7 +108,6 @@ export function useAssistant() {
     const el = inputElement.value;
     if (el) { el.style.height = "auto"; el.style.height = Math.min(180, Math.max(52, el.scrollHeight)) + "px"; }
   }
-  async function activeTab() { return ownerTabId === undefined ? (await chrome.tabs.query({ active: true, windowId }))[0] : chrome.tabs.get(ownerTabId); }
   async function capture(id: number): Promise<AssistantContext> {
     let result;
     try { result = await chrome.tabs.sendMessage(id, { type: "assistant-context" }); }
@@ -117,8 +118,9 @@ export function useAssistant() {
   async function readPage(required = false): Promise<{ context: AssistantContext; tabId: number } | null> {
     const version = ++readVersion;
     try {
-      const tab = await activeTab();
-      if (!tab?.id || !/^https:\/\/([^.\/]+\.)?x\.com\//.test(tab.url ?? "")) throw new Error("请打开 X 页面后再试。");
+      if (ownerTabId === undefined) throw new Error('请从 X 标签页打开聊天侧栏。');
+      const tab = await chrome.tabs.get(ownerTabId).catch(() => undefined);
+      if (tab?.id !== ownerTabId || !isAssistantTab(tab.url)) throw new Error('请从当前 X 标签页重新打开聊天侧栏。');
       const snapshot = await capture(tab.id);
       const changeAccount = accountQueue.catch(() => {}).then(async () => {
         if (version !== readVersion || disposed) return;
@@ -343,34 +345,26 @@ export function useAssistant() {
     if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void send(); }
   }
   async function scrollDown() { await nextTick(); if (chatArea.value) chatArea.value.scrollTop = chatArea.value.scrollHeight; }
-  const activated = (info: chrome.tabs.TabActiveInfo) => { if (info.windowId === windowId) void readPage().then(loadCatalog); };
-  const updated = (_id: number, info: chrome.tabs.TabChangeInfo) => { if (info.url || info.status === "complete") void readPage().then(loadCatalog); };
+  const updated = (id: number, info: chrome.tabs.TabChangeInfo) => {
+    if (id === ownerTabId && (info.url || info.status === 'complete')) void readPage().then(loadCatalog);
+  };
   const persistBeforeClose = () => { clearTimeout(draftTimer); void persist().catch(() => {}); };
   const focused = () => { void readPage().then(loadCatalog); };
-  const shown = (event: MessageEvent) => {
-    // The parent may request focus only. Never accept chat content or actions from page messages.
-    if (event.source === window.parent && event.data?.type === 'fast-social-assistant-shown') void readPage().then(loadCatalog).then(() => { if (!historyOpen.value) return focusInput(); });
-  };
   onMounted(async () => {
     try {
-      windowId = (await chrome.windows.getCurrent()).id;
-      ownerTabId = (await chrome.tabs.getCurrent())?.id;
-      store = new ConversationStore(chrome.storage.local, ownerTabId);
       await initConfig();
     } catch (e) { error.value = messageOf(e); }
     await readPage(); await loadCatalog(); ready.value = true;
-    chrome.tabs.onActivated.addListener(activated); chrome.tabs.onUpdated.addListener(updated);
+    chrome.tabs.onUpdated.addListener(updated);
     window.addEventListener("pagehide", persistBeforeClose);
     window.addEventListener("focus", focused);
-    window.addEventListener("message", shown);
     await scrollDown(); await focusInput();
   });
   onBeforeUnmount(() => {
     disposed = true; readVersion++; catalogVersion++; persistBeforeClose();
-    chrome.tabs.onActivated.removeListener(activated); chrome.tabs.onUpdated.removeListener(updated);
+    chrome.tabs.onUpdated.removeListener(updated);
     window.removeEventListener("pagehide", persistBeforeClose);
     window.removeEventListener("focus", focused);
-    window.removeEventListener("message", shown);
   });
   return { current, input, messages, skills, accountName, busy, ready, filling, error, notice, historyOpen, search, explicitSkill, lastSkill, runningSkill, skillName,
     postTemplates, showPostTemplates, selectedPostTemplateId, postTemplateChoice, postTemplateSelectionNotice,

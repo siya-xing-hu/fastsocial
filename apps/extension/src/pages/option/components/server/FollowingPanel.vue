@@ -31,8 +31,12 @@
                 <span v-if="state.status.enabled && state.status.nextRunAt">下次定时同步：{{ date(state.status.nextRunAt) }}</span>
               </div>
               <p v-else-if="!state.readError" class="muted" role="status">正在读取同步状态…</p>
-              <ActionButton action="run" :label="`立即同步 @${owner.username} 的关注名单`" :loading="state.status?.status === 'running'"
-                :disabled="!state.status || syncBusyOwner !== null || busy || state.status.status === 'running'" @click="changeSync(owner, 'run')" />
+              <div class="toolbar following-sync-actions">
+                <ActionButton action="run" :label="`立即同步 @${owner.username} 的关注名单`" :loading="state.status?.status === 'running'"
+                  :disabled="!state.status || syncBusyOwner !== null || busy || state.status.status === 'running'" @click="changeSync(owner, 'run')" />
+                <ActionButton action="retry" :label="`从头同步 @${owner.username} 的关注名单`"
+                  :disabled="!state.status || syncBusyOwner !== null || busy || state.status.status === 'running'" @click="changeSync(owner, 'restart')" />
+              </div>
             </div>
             <p v-if="state.actionError || state.readError || state.status?.error" class="error" role="alert">{{ state.actionError || state.readError || state.status?.error }}</p>
           </li>
@@ -259,7 +263,7 @@ function relationshipLabel(entry: FollowingRow) {
 }
 
 function sameSyncAccount(owner: ManagedAccount, state: SyncAccountState) {
-  return !disposed && syncStates.get(owner.id) === state
+  return !disposed && syncStates.get(owner.id) === state && state.actorId === owner.actorId
     && accounts.value.some(account => account.id === owner.id && account.actorId === owner.actorId);
 }
 
@@ -283,30 +287,33 @@ async function refreshSyncStatus(owner: ManagedAccount, state: SyncAccountState)
   }
 }
 
-async function changeSync(owner: ManagedAccount, action: 'enable' | 'disable' | 'run') {
+async function changeSync(owner: ManagedAccount, action: 'enable' | 'disable' | 'run' | 'restart') {
   const state = syncStates.get(owner.id);
+  const startsSync = action === 'run' || action === 'restart';
   if (!state?.status || !sameSyncAccount(owner, state) || syncBusyOwner.value !== null || busy.value
-    || (action === 'run' && state.status.status === 'running')) return;
+    || (startsSync && state.status.status === 'running')) return;
   syncBusyOwner.value = owner.id;
   try {
     const account = `「${owner.name} · @${owner.username}」`;
     if (action !== 'disable' && !await confirmOperation({
-      title: action === 'enable' ? '启用定时同步' : '立即同步关注名单',
+      title: action === 'enable' ? '启用定时同步' : action === 'restart' ? '从头同步关注名单' : '立即同步关注名单',
       message: action === 'enable'
         ? `每 3 小时使用${account}读取 X 上你关注的用户，每次最多 5 页，计入账号读取额度。不会改变 X 上的关系。是否启用？`
+        : action === 'restart'
+        ? `使用${account}丢弃本轮尚未完成的分页进度，从第 1 页重新读取关注名单。本地已有记录、画像和删除保护会保留，不改变 X 上的关注关系。本次最多 5 页，仍受 X 实际限流和账号每日额度限制。是否继续？`
         : `使用${account}读取 X 上你关注的用户，本次最多 5 页，计入账号读取额度。是否继续？`,
     })) return;
-    if (!state.status || !sameSyncAccount(owner, state) || busy.value || (action === 'run' && state.status.status === 'running')) return;
+    if (!state.status || !sameSyncAccount(owner, state) || busy.value || (startsSync && state.status.status === 'running')) return;
     const current = ++state.revision;
     state.reading = false;
     state.actionError = '';
-    const saved = await requestLocalService<FollowingSyncStatus>(syncPath(owner.id), action === 'run'
-      ? { method: 'POST' }
+    const saved = await requestLocalService<FollowingSyncStatus>(syncPath(owner.id), startsSync
+      ? { method: 'POST', ...(action === 'restart' ? { body: { fromStart: true } } : {}) }
       : { method: 'PUT', body: { enabled: action === 'enable' } });
     if (current === state.revision && sameSyncAccount(owner, state)) {
       state.status = saved;
       state.readError = '';
-      showNotice(action === 'run' ? '已提交同步' : action === 'enable' ? '已启用定时同步' : '已停用定时同步');
+      showNotice(startsSync ? '已提交同步' : action === 'enable' ? '已启用定时同步' : '已停用定时同步');
     }
   } catch (failure) {
     if (sameSyncAccount(owner, state)) state.actionError = message(failure);
@@ -462,6 +469,7 @@ const updateSummary = (entry: FollowingRow) => action(entry, 'summary');
 .following-sync-controls { display:flex; align-items:center; gap:12px; }
 .following-sync-controls strong { font-size:13px; overflow-wrap:anywhere; }
 .following-sync-status { display:flex; align-items:center; gap:10px; justify-content:space-between; margin-top:4px; }
+.following-sync-actions { flex-wrap:nowrap; }
 .following-sync-progress { display:flex; flex-wrap:wrap; gap:6px 16px; }
 .following-sync-current { flex-basis:100%; }
 .following-sync-account .error { margin:6px 0 0; }

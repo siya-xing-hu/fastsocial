@@ -42,7 +42,8 @@ export default defineManifest(async () => {
       "storage",
       "webRequest",
       "tabs",
-      "scripting"
+      "scripting",
+      "sidePanel"
     ],
     action: {
       // default_title: "Click to show Fast Social Config",
@@ -51,7 +52,7 @@ export default defineManifest(async () => {
     commands: {
       "open-assistant": {
         suggested_key: { default: "Alt+Shift+S" },
-        description: "打开或收起聊天助手",
+        description: "打开聊天助手",
       },
       "open-options": {
         suggested_key: {
@@ -61,10 +62,6 @@ export default defineManifest(async () => {
       },
     },
     options_page: "src/pages/option/option.html",
-    web_accessible_resources: [{
-      resources: ["src/pages/assistant/assistant.html"],
-      matches: ["https://x.com/*", "https://*.x.com/*"],
-    }],
     content_scripts: [
       {
         js: ["src/content-script.ts"],

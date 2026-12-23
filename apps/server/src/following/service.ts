@@ -40,7 +40,7 @@ export class FollowingService {
   }
   syncStatus(accountId: string) { return this.sync.status(this.owner(accountId), accountId); }
   configureSync(accountId: string, enabled: boolean) { return this.sync.configure(this.owner(accountId), accountId, enabled); }
-  syncNow(accountId: string) { return this.sync.run(this.owner(accountId), accountId); }
+  syncNow(accountId: string, fromStart = false) { return this.sync.run(this.owner(accountId), accountId, fromStart); }
   async deleteRecord(accountId: string, id: string): Promise<void> {
     const actorId = this.owner(accountId);
     await this.lock(actorId, async () => {

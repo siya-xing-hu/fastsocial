@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { trace, withTrace, errorDetails } from '../../observability/trace.ts';
 
 export const X_REQUEST_INTERVAL_MS = 10_000;
+export class XRequestQueueClosedError extends Error {}
 const guards = new AsyncLocalStorage<() => void>();
 const queuedRequests = new AsyncLocalStorage<boolean>();
 
@@ -106,6 +107,6 @@ export class XRequestQueue {
 
   stop(): void { this.controller.abort(); }
   private ensureOpen(): void {
-    if (this.controller.signal.aborted) throw new Error('服务正在停止，排队中的 X 请求未发送');
+    if (this.controller.signal.aborted) throw new XRequestQueueClosedError('服务正在停止，排队中的 X 请求未发送');
   }
 }

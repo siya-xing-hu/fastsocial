@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import {
   renderPrompt,
   RANDOM_WORKFLOW_ACCOUNT,
+  MAX_WORKFLOW_FOLLOWS,
   type SocialPost,
   type Workflow,
   type WorkflowPreview,
@@ -23,9 +24,9 @@ import type { SettingsRepository } from "../repositories/settings-repository.ts"
 import type { OutreachAdapter, OutreachFollowResult, OutreachPost } from "../outreach/types.ts";
 import type { MonitorRunner, UserWorkflowBatch } from '../monitor/monitor-runner.ts';
 import type { WorkflowDecision } from './matcher.ts';
-import { AccountRequestLimitError } from '../configuration/request-limits.ts';
+import { getXAccountFailure, XAccountIdentityError } from '../adapters/x/errors.ts';
 import { WorkflowProgress, type ReportAnalysisProgress } from './progress.ts';
-import { withXRequestGuard, withQueuedXRequests } from '../adapters/x/request-queue.ts';
+import { withXRequestGuard, withQueuedXRequests, XRequestQueueClosedError } from '../adapters/x/request-queue.ts';
 import { trace, withTrace, setTraceFields, errorDetails, type ExecutionLogger } from '../observability/trace.ts';
 import { ValidationError } from '../http/validation.ts';
 
@@ -55,6 +56,21 @@ class RunCancelled extends Error {
   }
 }
 class FollowSkipped extends Error {}
+const WAIT_FOR_FOLLOW_SCHEDULE = '本次已达到关注上限，剩余任务将在下次定时执行时继续';
+
+function isWorkflowCancellation(error: unknown): boolean {
+  const visited = new Set<Error>();
+  for (let cause = error; cause instanceof Error && !visited.has(cause); cause = cause.cause) {
+    if (cause instanceof RunCancelled || cause instanceof XRequestQueueClosedError) return true;
+    visited.add(cause);
+  }
+  return false;
+}
+
+function intervalElapsed(w: Workflow): boolean {
+  return !w.lastCheckedAt || Date.now() - Date.parse(w.lastCheckedAt) >= w.intervalMinutes * 60_000;
+}
+
 export class WorkflowService {
   private deps: Dependencies;
   private timer: ReturnType<typeof setInterval> | undefined;
@@ -96,7 +112,7 @@ export class WorkflowService {
     const account = w.accountId === RANDOM_WORKFLOW_ACCOUNT
       ? accounts[Math.min(accounts.length - 1, Math.floor((this.deps.random?.() ?? Math.random()) * accounts.length))]
       : accounts.find(a => a.id === w.accountId);
-    if (!account) throw new Error('没有可用的执行账号，请检查账号 Cookie；互动操作需要 Cookie 包含 twid');
+    if (!account) throw new XAccountIdentityError('没有可用的执行账号，请检查账号 Cookie；互动操作需要 Cookie 包含 twid');
     return account;
   }
   private async fetch(w: Workflow, accountId: string): Promise<OutreachPost[]> {
@@ -186,9 +202,7 @@ export class WorkflowService {
         w.enabled &&
         !this.active.has(w.id) &&
         (!w.retryAt || Date.now() >= Date.parse(w.retryAt)) &&
-        (!w.lastCheckedAt ||
-          Date.now() - Date.parse(w.lastCheckedAt) >=
-            w.intervalMinutes * 60_000)
+        intervalElapsed(w)
       ) {
         await this.run(w.id);
       }
@@ -197,11 +211,16 @@ export class WorkflowService {
   runs(): WorkflowRun[] {
     return this.deps.repository.list().flatMap(w => {
       const run = this.latestRuns.get(w.id);
+      if (run?.status === 'deferred' && this.deps.repository.checkpoint(w.id)?.configuration !== workflowConfiguration(w)) return [];
       return run ? [{ ...run, batch: run.batch ? { ...run.batch } : undefined }] : [];
     });
   }
   runOnce(id: string): WorkflowRun | null {
-    if (this.stopping || !this.deps.repository.get(id)) return null;
+    const w = this.deps.repository.get(id);
+    if (this.stopping || !w) return null;
+    const checkpoint = this.deps.repository.checkpoint(id);
+    if (checkpoint?.run.status === 'deferred' && checkpoint.configuration === workflowConfiguration(w))
+      throw new ValidationError(WAIT_FOR_FOLLOW_SCHEDULE);
     void this.run(id, true);
     return { ...this.latestRuns.get(id)! };
   }
@@ -210,7 +229,9 @@ export class WorkflowService {
     if (!w) throw new ValidationError('编排不存在');
     const configuration = workflowConfiguration(w);
     const checkpoint = this.deps.repository.checkpoint(id);
-    if (checkpoint && checkpoint.run.status !== 'done' && checkpoint.configuration !== configuration)
+    if (checkpoint?.run.status === 'deferred' && checkpoint.configuration === configuration)
+      throw new ValidationError(WAIT_FOR_FOLLOW_SCHEDULE);
+    if (checkpoint && checkpoint.run.status !== 'done' && checkpoint.run.status !== 'deferred' && checkpoint.configuration !== configuration)
       throw new ValidationError('失败后编排已修改，不能按当前配置恢复原轮次');
     const round = checkpoint?.configuration === configuration && checkpoint.run.status !== 'done' ? checkpoint : undefined;
     const unresolved = round ? this.deps.repository.checkpointRecords(round).filter(r => r.status !== 'done' && r.status !== 'skipped')
@@ -246,8 +267,9 @@ export class WorkflowService {
     if (!w || (!manual && !w.enabled)) return Promise.resolve();
     const saved = this.deps.repository.checkpoint(id);
     const resume = saved?.configuration === workflowConfiguration(w) && saved.run.status !== 'done' ? saved : undefined;
-    // A normal run must not bypass confirmation or replace an unfinished action queue.
-    if (resume?.analysisComplete && resume.run.status !== 'limited' && !retry) {
+    const waitingForSchedule = resume?.run.status === 'deferred';
+    // A planned pause continues only on schedule. Failed rounds still require a confirmed retry.
+    if (resume && (waitingForSchedule ? manual || !intervalElapsed(w) : resume.analysisComplete && resume.run.status !== 'limited' && !retry)) {
       this.latestRuns.set(id, resume.run);
       return Promise.resolve();
     }
@@ -270,7 +292,7 @@ export class WorkflowService {
         run.status = 'failed'; run.error = error instanceof Error ? error.message : String(error);
         trace('workflow.error', '监听执行异常', { error: errorDetails(error) });
       } finally {
-        run.finishedAt = new Date().toISOString();
+        run.finishedAt ??= new Date().toISOString();
         if (this.deps.repository.get(id)) this.deps.repository.saveCheckpoint(checkpoint);
         trace('workflow.finish', '监听整体运行结果', { ...run, durationMs: Date.parse(run.finishedAt) - Date.parse(run.startedAt) });
       }
@@ -320,6 +342,12 @@ export class WorkflowService {
         { ...update, scanned: run.scanned, aiMatched: run.aiMatched, completed: run.completed });
     };
     let record: WorkflowRecord | undefined;
+    let newFollows = 0;
+    let deferred = false;
+    const deferAtFollowLimit = () => {
+      deferred = newFollows >= MAX_WORKFLOW_FOLLOWS;
+      return deferred;
+    };
     try {
       this.ensureCurrent(w);
       if (!w.actions.length) throw new Error('请先添加执行动作');
@@ -369,7 +397,7 @@ export class WorkflowService {
         post: item.post, reason, status: 'pending', actions: w.actions.map((a, index) => {
           const previous = history.get(item.post.id)?.get(actionKeys[index]!);
           if (previous === 'done') return { type: a.type, status: 'skipped', result: '本账号此前已完成此动作，未重复发送' };
-          if (previous === 'uncertain') return { type: a.type, status: 'uncertain', result: '此前发送结果待核对，需确认未发送后手动重试' };
+          if (previous === 'uncertain') return { type: a.type, status: 'skipped', result: '此前发送结果待核对，未重复发送' };
           if (a.type === 'like') {
             const self = item.userId === account.actorId || item.post.authorId === account.actorId
               || item.post.author.replace(/^@/, '').toLowerCase() === account.username.toLowerCase();
@@ -389,7 +417,7 @@ export class WorkflowService {
         record = existing ?? prepare(item, result.message);
         const savedActor = existing?.actorId ?? existing?.resume?.actorId;
         if (savedActor && savedActor !== account.actorId)
-          throw new Error('执行账号的 X 身份已变化，不能使用其他账号重试原动作');
+          throw new XAccountIdentityError('执行账号的 X 身份已变化，不能使用其他账号重试原动作');
         record.actorId ??= account.actorId || undefined;
         const firstUnfinished = existing?.actions.find(step => step.status !== 'done' && step.status !== 'skipped');
         const retryFollow = !!retry && firstUnfinished?.type === 'follow' && (firstUnfinished.status === 'failed' || firstUnfinished.status === 'uncertain');
@@ -414,6 +442,20 @@ export class WorkflowService {
           persist([currentRecord]);
           trace('workflow.action.skipped', '跳过当前动作，继续后续步骤', { action: step.type, reason });
         };
+        const attempt = async <T>(step: WorkflowRecord['actions'][number], work: () => Promise<T>, sending = false) => {
+          try { return { value: await work() }; }
+          catch (error) {
+            if (isWorkflowCancellation(error) || error instanceof FollowSkipped || getXAccountFailure(error)) throw error;
+            if (error instanceof Error && 'code' in error && typeof error.code === 'string' && error.code.startsWith('ERR_SQLITE_')) throw error;
+            this.ensureCurrent(w);
+            const cause = error instanceof Error ? error.message : String(error);
+            // Replies and notifications have no reliable read-after-write check. Keep the
+            // history guard even though the workflow can finish this candidate.
+            if (sending && (step.type === 'reply' || step.type === 'notify')) step.outcomeUncertain = true;
+            skipAction(step, `动作失败：${cause}${step.outcomeUncertain ? '；发送结果待核对，未自动重发' : ''}`);
+            return undefined;
+          }
+        };
         const finish = () => {
           const completed = currentRecord.actions.some(step => step.status === 'done');
           currentRecord.status = completed ? 'done' : 'skipped';
@@ -428,28 +470,34 @@ export class WorkflowService {
           if (retryFollow) {
             const step = record.actions.find(step => step.type === 'follow' && step.status === 'pending')!;
             step.status = 'running'; persist([record]);
-            if (!item.userId) item.userId = await this.deps.userId(post.author, account.id);
-            record.resume!.userId = item.userId;
-            trace('workflow.follow.retry', '手动重试：先核对关注关系，再决定是否发送关注', { userId: item.userId });
-            const result = this.deps.x.retryFollow
-              ? await this.deps.x.retryFollow(identity!, item.userId, post.author)
-              : await this.retryUntrackedFollow(identity!, item);
-            this.ensureCurrent(w);
-            if (result.created === false && result.skipScope !== 'follow')
-              throw new FollowSkipped(result.skipReason ?? '未建立关注关系，跳过后续动作');
-            if (!result.following) {
-              throw new Error('X 未确认关注成功，已停止后续动作');
+            const checked = await attempt(step, async () => {
+              if (!item.userId) item.userId = await this.deps.userId(post.author, account.id);
+              currentRecord.resume!.userId = item.userId;
+              trace('workflow.follow.retry', '手动重试：先核对关注关系，再决定是否发送关注', { userId: item.userId });
+              return this.deps.x.retryFollow
+                ? this.deps.x.retryFollow(identity!, item.userId, post.author)
+                : this.retryUntrackedFollow(identity!, item);
+            });
+            if (checked) {
+              const result = checked.value;
+              this.ensureCurrent(w);
+              if (result.created === false && result.skipScope !== 'follow')
+                throw new FollowSkipped(result.skipReason ?? '未建立关注关系，跳过后续动作');
+              if (!result.following) skipAction(step, 'X 未确认关注成功');
+              else {
+                if (result.created !== false) newFollows++;
+                ensureEligible();
+                if (result.created === false) skipAction(step, '已核对为已关注，未重复发送');
+                else {
+                  step.status = 'done'; step.result = '已关注'; step.newlyFollowed = true; newlyFollowed = true;
+                  progress.followed(post.id);
+                }
+                item.following = true; record.resume!.following = true;
+                followedAuthors.add(post.author.toLowerCase());
+                persist([record]);
+                trace('workflow.action.done', '手动重试关注已核对完成', { action: 'follow', result: step.result, newlyFollowed });
+              }
             }
-            ensureEligible();
-            if (result.created === false) skipAction(step, '已核对为已关注，未重复发送');
-            else {
-              step.status = 'done'; step.result = '已关注'; step.newlyFollowed = true; newlyFollowed = true;
-            }
-            item.following = true; record.resume!.following = true;
-            followedAuthors.add(post.author.toLowerCase());
-            persist([record]);
-            trace('workflow.action.done', '手动重试关注已核对完成', { action: 'follow', result: step.result, newlyFollowed });
-            if (newlyFollowed) progress.followed(post.id);
           }
           if (record.actions.every(step => step.status === 'done' || step.status === 'skipped')) {
             finish(); return;
@@ -469,36 +517,38 @@ export class WorkflowService {
             if (action.type === 'reply' && requiresFollow && !newlyFollowed) {
               skipAction(step, '没有本次新关注成功的记录，跳过回复'); continue;
             }
-            if (step.status === 'uncertain') throw new Error(step.result ?? '此前发送结果待核对，请先核对后手动重试');
+            if (step.status === 'uncertain') {
+              if (step.type === 'reply' || step.type === 'notify') step.outcomeUncertain = true;
+              skipAction(step, '此前发送结果待核对，未重复发送'); continue;
+            }
             let replyText = "";
             if (action.type === "reply") {
               trace('workflow.reply.prepare', '准备回复内容', { mode: action.mode, action });
-              if (step.replyText) replyText = step.replyText;
-              else if (action.mode === "text") replyText = action.text;
-              else if (action.mode === "skill") {
-                if (!this.deps.generateReply) throw new Error("回复 Skill 不可用");
-                replyText = await withTrace({ aiOperation: 'AI 生成回复' }, () => this.deps.generateReply!(account.id, post, action, profile));
-              }
-              else {
-                const prompt = this.deps.settings
-                  .getInteractionPrompts()
-                  .find((p) => p.id === action.promptId);
-                if (!prompt) throw new Error("回复模板已删除");
+              const prepared = await attempt(step, async () => {
+                if (step.replyText) return step.replyText;
+                if (action.mode === 'text') return action.text;
+                if (!this.deps.generateReply) throw new Error('回复 Skill 不可用');
+                if (action.mode === 'skill') return withTrace({ aiOperation: 'AI 生成回复' }, () => this.deps.generateReply!(account.id, post, action, profile));
+                const prompt = this.deps.settings.getInteractionPrompts().find(p => p.id === action.promptId);
+                if (!prompt) throw new Error('回复模板已删除');
                 const elements = renderPrompt(prompt.prompt, {
                     input: action.input,
                     reply: post.text,
                     targetLanguage: this.deps.settings.configuration.profile(account.id).primaryLanguage,
                   });
-                if (!this.deps.generateReply) throw new Error('回复 Skill 不可用');
-                replyText = await withTrace({ aiOperation: 'AI 生成回复' }, () => this.deps.generateReply!(account.id, post, { type: 'reply', mode: 'skill', elements }, profile));
-              }
-              if (!replyText.trim()) throw new Error("回复内容为空");
+                return withTrace({ aiOperation: 'AI 生成回复' }, () => this.deps.generateReply!(account.id, post, { type: 'reply', mode: 'skill', elements }, profile));
+              });
+              if (!prepared) continue;
+              replyText = prepared.value;
+              if (!replyText.trim()) { skipAction(step, '回复内容为空'); continue; }
               step.replyText = replyText;
               trace('workflow.reply.ready', '回复内容已准备', { text: replyText });
             }
             this.ensureCurrent(w);
             if (action.type === "follow" && !item.userId) {
-              item.userId = await this.deps.userId(post.author, account.id);
+              const resolved = await attempt(step, () => this.deps.userId(post.author, account.id));
+              if (!resolved) continue;
+              item.userId = resolved.value;
               record.resume!.userId = item.userId;
             }
             this.ensureCurrent(w);
@@ -508,12 +558,14 @@ export class WorkflowService {
             trace('workflow.action.start', `开始${({ follow: '关注作者', reply: '回复 Post', notify: '发送通知', like: '点赞' })[action.type]}`,
               { action: action.type, userId: item.userId, ...(action.type === 'reply' ? { text: replyText } : {}) });
             if (action.type === "follow") {
-              const result = await this.deps.x.follow(identity!, item.userId, post.author);
+              const followed = await attempt(step, () => this.deps.x.follow(identity!, item.userId, post.author));
+              if (!followed) continue;
+              const result = followed.value;
               this.ensureCurrent(w);
               if (result.created === false && result.skipScope !== 'follow')
                 throw new FollowSkipped(result.skipReason ?? '未建立新的关注关系，跳过后续动作');
-              if (!result.following)
-                throw new Error("X 未确认关注成功，已停止后续动作");
+              if (!result.following) { skipAction(step, 'X 未确认关注成功'); continue; }
+              if (result.created !== false) newFollows++;
               ensureEligible();
               item.following = true; record.resume!.following = true;
               followedAuthors.add(post.author.toLowerCase());
@@ -522,23 +574,25 @@ export class WorkflowService {
               step.newlyFollowed = true;
               newlyFollowed = true;
               progress.followed(post.id);
-            } else if (action.type === "reply")
-              step.result = await withXRequestGuard(ensureEligible, () => this.deps.x.reply(
-                identity!,
-                post.id,
-                replyText
-              ));
+            } else if (action.type === 'reply') {
+              const sent = await attempt(step, () => withXRequestGuard(ensureEligible,
+                () => this.deps.x.reply(identity!, post.id, replyText)), true);
+              if (!sent) continue;
+              step.result = sent.value;
+            }
             else if (action.type === 'like') {
-              const liked = await this.likes.execute(identity!, post, !!retry, () => { this.ensureCurrent(w); ensureEligible(); });
-              step.result = liked.message;
-              if (liked.skipped) step.status = 'skipped';
+              const liked = await attempt(step, () => this.likes.execute(identity!, post, !!retry, () => { this.ensureCurrent(w); ensureEligible(); }));
+              if (!liked) continue;
+              step.result = liked.value.message;
+              if (liked.value.skipped) step.status = 'skipped';
             } else {
-              await this.deps.notify(
+              const notified = await attempt(step, () => this.deps.notify(
                 [action.content, result.message, post.text]
                   .filter(Boolean)
                   .join("\n\n"),
                 post
-              );
+              ), true);
+              if (!notified) continue;
               step.result = "已通知";
             }
             if (step.status !== "skipped") step.status = "done";
@@ -577,13 +631,15 @@ export class WorkflowService {
       for (const entry of resumeRecords) {
         this.ensureCurrent(w);
         if (entry.status === 'done' || entry.status === 'skipped') continue;
+        if (deferAtFollowLimit()) break;
+        if (entry.status !== 'pending' && !retry) throw new Error('本轮存在需要核对的动作，请手动恢复');
         account = this.selectAccount(entry.accountId ? { ...w, accountId: entry.accountId } : w);
         identity = w.actions.some(a => a.type === 'follow' || a.type === 'reply' || a.type === 'like') ? this.deps.x.identity(account.id) : null;
         setTraceFields({ accountId: account.id, accountName: account.name, actorId: account.actorId });
         await act({ post: entry.post, userId: entry.resume!.userId, name: entry.post.author,
           following: entry.resume!.following, followedBy: null }, { message: entry.reason }, checkpoint.userBatch?.profile, entry);
       }
-      if (checkpoint.analysisComplete && checkpoint.userBatch) {
+      if (!deferred && checkpoint.analysisComplete && checkpoint.userBatch) {
         if (!this.deps.userListener) throw new Error('指定用户监听恢复服务不可用');
         this.deps.userListener.completeWorkflowBatch(id, checkpoint.userBatch, commit);
       }
@@ -631,42 +687,50 @@ export class WorkflowService {
           trace('workflow.checkpoint.saved', '本轮全部命中项已保存', { runId: run.id, count: records.length, scanned: run.scanned, aiMatched: run.aiMatched });
           for (const [index, item] of matched.entries()) {
             this.ensureCurrent(w);
+            if (deferAtFollowLimit()) break;
             await act(item, byPost.get(item.post.id)!, batch?.profile, records[index]!);
           }
         };
         if (w.source === 'user' && this.deps.userListener) {
           await this.deps.userListener.withWorkflowBatch(w, account.id, false, process, commit,
-            report, postIds => { progress.scan(postIds); persist(); });
+            report, postIds => { progress.scan(postIds); persist(); }, () => !deferred);
         } else await process();
       }
       this.ensureCurrent(w);
+      const finishedAt = new Date().toISOString();
       const current = repo.get(id);
       if (current)
         repo.write({
           ...current,
-          lastCheckedAt: new Date().toISOString(),
-          interactionScan: null, postScan: null, lastSeenPostId: null,
+          lastCheckedAt: finishedAt,
+          ...(!deferred ? { interactionScan: null, postScan: null, lastSeenPostId: null } : {}),
           lastError: null,
           retryAt: null,
           enabled: retry?.restoreEnabled ? true : current.enabled,
           resumeEnabledAfterFailure: false,
         });
-      run.status = "done";
+      run.status = deferred ? 'deferred' : 'done';
+      run.finishedAt = finishedAt;
+      if (deferred) trace('workflow.follow.deferred', '达到本次关注上限，等待下次定时继续', { newFollows });
       persist();
     } catch (error) {
-      const limited = error instanceof AccountRequestLimitError;
+      const cancelled = isWorkflowCancellation(error);
+      const accountFailure = getXAccountFailure(error);
+      const safeToResume = !!accountFailure && !accountFailure.writeResultUncertain;
+      const resetsAt = safeToResume && accountFailure?.kind === 'rate_limit' ? accountFailure.retryAt : null;
+      const limited = resetsAt !== null;
       const active = record?.actions.find((a) => a.status === "running");
       const cause = error instanceof Error ? error.message : String(error);
-      const message = record && active && !limited && !(error instanceof RunCancelled)
+      const message = record && active && !limited && !cancelled
         ? `${({ follow: '关注', reply: '回复', notify: '通知', like: '点赞' })[active.type]} @${record.post.author.replace(/^@/, '')}（Post ${record.post.id}）失败：${cause}；已暂停后续动作，不会自动重发`
         : cause;
-      run.status = limited ? "limited" : error instanceof RunCancelled ? "cancelled" : "failed";
+      run.status = limited ? "limited" : cancelled ? "cancelled" : "failed";
       run.error = message;
       trace('workflow.error', '监听执行未完成', { status: run.status, recordId: record?.id, postId: record?.post.id, action: active?.type,
         error: errorDetails(error), message, scanned: run.scanned, aiMatched: run.aiMatched, completed: run.completed });
       if (record) {
-        record.status = limited ? "pending" : active ? "uncertain" : "failed";
-        if (limited) {
+        record.status = safeToResume ? "pending" : active ? "uncertain" : "failed";
+        if (safeToResume) {
           const blocked = active ?? record.actions.find(a => a.status === 'pending');
           if (blocked) { blocked.status = 'pending'; blocked.result = message; }
         } else if (active) {
@@ -682,12 +746,13 @@ export class WorkflowService {
         if (repo.get(id)) persist([record]);
       }
       const current = repo.get(id);
-      if (current && !(error instanceof RunCancelled))
+      const pause = !limited && (!!record || !!accountFailure);
+      if (current && !cancelled)
         repo.write({
           ...current,
-          enabled: record && !limited ? false : current.enabled,
-          resumeEnabledAfterFailure: !!(retry?.restoreEnabled || current.resumeEnabledAfterFailure || (record && !limited && current.enabled)),
-          retryAt: limited ? error.resetsAt : null,
+          enabled: pause ? false : current.enabled,
+          resumeEnabledAfterFailure: !!(retry?.restoreEnabled || current.resumeEnabledAfterFailure || (pause && current.enabled)),
+          retryAt: resetsAt === null ? null : new Date(resetsAt).toISOString(),
           lastCheckedAt: new Date().toISOString(),
           lastError: message,
         });

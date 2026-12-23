@@ -183,7 +183,7 @@ docker compose logs --no-log-prefix --tail=500 -f fast-social
 
 `following_users` 按自己的稳定 X actor ID 与目标用户 ID 分开保存关注信息和画像。手动操作与监听共用账号锁和请求额度；写入前持久化待确认记录，重启后不重发。取消关注保留记录，刷新关系只读取数据。删除只清除本地记录和画像，之后的同步不重新加入该用户；手动添加可恢复。历史记录继续保留并由实际关系核对。画像任务串行运行，使用最新 Profile 和最多 10 条非转发 Post；生成格式和 150～250 字建议由提示词约束；服务端容忍引用 ID、kind、段落格式等差异，保留可读取的画像正文，本次实际使用的所有原帖以 `summaryEvidence` 保存；摘要失败不改变关注结果，可单独重试。两个账号的关系与画像条目彼此隔离。
 
-关注名单定时同步默认关闭，按账号开启后每 3 小时运行一批，每批最多 5 页。「立即同步」可在定时时间前续读，同一账号只运行一批，仍须等待实际限流复位。同步使用 X Web GraphQL `Following`，可用 `X_FOLLOWING_OPERATION_ID` 覆盖操作 ID。每页计入该账号的 Profile／关系额度，读取不等待写入队列的 10 秒间隔。未完成保留断点和上次完整快照，名单读完才提交。返回的 `followed_by` 布尔值用于更新互关。状态接口的 `progress` 记录整轮 `followingPages` 和当前名单是否读完 `complete`。
+关注名单定时同步默认关闭，按账号开启后每 3 小时运行一批，每批最多 5 页。「立即同步」可在定时时间前续读，同一账号只运行一批，仍须等待实际限流复位。「从头同步」通过开始前校验后清除该账号未完成轮次的临时页和游标，从第一页读取；运行中、凭证不可用或尚在限流等待时拒绝重启并保留原断点。重启不改变定时开关、上次完整同步时间或已发布的列表、画像及删除／主动退出保护。同步使用 X Web GraphQL `Following`，可用 `X_FOLLOWING_OPERATION_ID` 覆盖操作 ID。每页计入该账号的 Profile／关系额度，读取不等待写入队列的 10 秒间隔。未完成保留断点和上次完整快照，名单读完才提交。返回的 `followed_by` 布尔值用于更新互关。状态接口的 `progress` 记录整轮 `followingPages` 和当前名单是否读完 `complete`。
 
 执行中显示本轮累计扫描、AI 命中、完成和“已跳过”数量；直接处理按原轮次模式显示“进入动作队列 X 条”，不显示批次；AI 筛选显示实际判断批次。至少一个步骤实际完成、其余完成或按规则跳过时计入 `completed`；全步骤跳过或资格规则整体阻止的入队记录计入 `skipped`，两者互斥，未入队内容不计跳过。旧轮次缺少 `skipped` 时可从本轮 checkpoint 记录补出。失败仍保留累计数量，列表在空闲时也读取运行状态。
 
@@ -199,7 +199,7 @@ X 请求使用既有网页接口，仍可能因 X 更新而失效。可覆盖 `X
 - `PUT /api/accounts/:id/translation`：以 `{ "enabled": true }` 独立保存自动翻译开关。
 - `GET /api/accounts/:id/usage`：读取各类请求今日用量、上限与重置时间。通过账号保存接口的 `dailyLimits` 设置完整的 `home/profile/posts/notifications/follow/unfollow/like/reply` 八项非负整数；旧配置保留已有额度并补齐缺项，通知读取与点赞的默认额度分别为 100 和 20。
 - `GET/POST /api/accounts/:id/following`：当前账号的关注列表（可用 `q` 搜索）／按 `{username}` 手动关注。
-- `GET/PUT/POST /api/accounts/:id/following/sync`：本地同步状态、保存 `{enabled}`、启动一批同步。状态中的 `pages` 为本批页数；`progress` 提供当前／续读方向及整轮各方向已读页数，没有可用进度时为 `null`。
+- `GET/PUT/POST /api/accounts/:id/following/sync`：本地同步状态、保存 `{enabled}`、启动一批同步。`POST` 默认从已有断点续读，可选传 `{ "fromStart": true }` 从头开始；两种方式每批最多 5 页。状态中的 `pages` 为本批页数；`progress` 提供整轮已读页数 `followingPages` 和是否完整 `complete`，没有可用进度时为 `null`。
 - `DELETE /api/accounts/:id/following/:entryId`：删除该账号的本地记录与画像。
 - `PUT /api/accounts/:id/following/:entryId/summary`：以 `{ "text": "..." }` 保存本地画像编辑，保留依据；生成中不可保存。
 - `POST /api/accounts/:id/following/:entryId/unfollow`、`/refresh`、`/summary`：取消关注、只读核对关系、后台更新画像。

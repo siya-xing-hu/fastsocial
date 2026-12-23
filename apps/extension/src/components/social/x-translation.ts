@@ -109,7 +109,8 @@ export function createXTranslator(options: Options) {
     for (const [element, binding] of bindings) if (!valid(element, binding)) {
       hovering.set(element, binding.point); remove(element, binding);
     }
-    const elements = document.querySelectorAll<HTMLElement>('[data-testid="tweetText"], article[role="article"] div[lang]');
+    // X also renders plain articles with language-tagged text and no test IDs.
+    const elements = document.querySelectorAll<HTMLElement>('[data-testid="tweetText"], article div[lang]');
     for (const element of elements) {
       if (bindings.has(element)) continue;
       const canonical = element.closest('[data-testid="tweetText"]');

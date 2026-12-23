@@ -213,7 +213,8 @@ export class WorkflowRepository {
         const ordinal = ordinals.get(action.type) ?? 0;
         ordinals.set(action.type, ordinal + 1);
         if (action.type !== 'reply' && action.type !== 'notify') continue;
-        const state = action.status === 'done' ? 'done' : action.status === 'running' || action.status === 'uncertain' ? 'uncertain' : null;
+        const state = action.status === 'done' ? 'done'
+          : action.status === 'running' || action.status === 'uncertain' || action.outcomeUncertain ? 'uncertain' : null;
         if (!state) continue;
         const actions = history.get(record.post.id) ?? new Map<string, 'done' | 'uncertain'>();
         const key = `${action.type}:${ordinal}`;

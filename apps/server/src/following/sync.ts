@@ -114,9 +114,12 @@ export class FollowingSync {
     return this.status(actorId, accountId);
   }
 
-  run(actorId: string, accountId: string): FollowingSyncStatus {
+  run(actorId: string, accountId: string, fromStart = false): FollowingSyncStatus {
     this.ensureAvailable();
-    if (this.active.has(actorId)) return this.status(actorId, accountId);
+    if (this.active.has(actorId)) {
+      if (fromStart) throw new ValidationError('关注同步正在运行，请等待本批完成后再从头执行');
+      return this.status(actorId, accountId);
+    }
     const state = this.state(actorId, accountId);
     if (state.retryNotBefore > this.now()) {
       const time = new Intl.DateTimeFormat('zh-CN', {
@@ -125,22 +128,24 @@ export class FollowingSync {
       throw new ValidationError(`关注同步受 X 限流或账号读取额度限制，请在北京时间 ${time} 后继续`);
     }
     const credential = this.credential(actorId, accountId);
-    if (!state.scan || state.scan.credential !== credential) {
-      const old = state.scan?.id;
+    if (fromStart) this.settings.configuration.requestLimits.assertAvailable(accountId, 'profile');
+    const replaceScan = fromStart || !state.scan || state.scan.credential !== credential;
+    const oldScanId = state.scan?.id;
+    if (replaceScan) {
       state.scan = {
         id: randomUUID(), credential, complete: false, cursor: null, visited: [], followingPages: 0, changedTargets: [],
       };
-      this.repo.discardScan(old, () => this.save(actorId, state));
     }
     const revision = ++state.revision;
     state.pages = 0;
     state.status = 'running';
     state.error = null;
     this.scheduleNext(state);
-    this.save(actorId, state);
+    if (replaceScan) this.repo.discardScan(oldScanId, () => this.save(actorId, state));
+    else this.save(actorId, state);
 
     // Defer execution until the active lock is visible to repeated manual clicks and the scheduler.
-    const work = withTrace({ accountId, actorId, job: 'following-sync', jobId: state.scan.id }, () =>
+    const work = withTrace({ accountId, actorId, job: 'following-sync', jobId: state.scan!.id }, () =>
       Promise.resolve().then(() => this.readBatch(actorId, accountId, revision, credential)).finally(() => this.active.delete(actorId)));
     this.active.set(actorId, work);
     return this.status(actorId, accountId);

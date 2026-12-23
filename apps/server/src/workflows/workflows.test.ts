@@ -1,4 +1,4 @@
-import { XRequestQueue } from '../adapters/x/request-queue.ts';
+import { XRequestQueue, XRequestQueueClosedError } from '../adapters/x/request-queue.ts';
 import assert from "node:assert/strict";
 import test from "node:test";
 import Fastify from "fastify";
@@ -17,6 +17,13 @@ import { OutreachXClient } from '../outreach/x-client.ts';
 import { FollowingRepository } from '../following/repository.ts';
 import { FollowingService } from '../following/service.ts';
 import { ExecutionLogger, type TraceEntry } from '../observability/trace.ts';
+import { ValidationError } from '../http/validation.ts';
+import { XAuthenticationError, XRequestError } from '../adapters/x/errors.ts';
+
+function uncertainAccountFailure(message: string): XRequestError {
+  return new XRequestError(message, { cause: new XAuthenticationError('模拟 X 登录失效'), writeResultUncertain: true });
+}
+
 function fixture() {
   const db = openDatabase(":memory:"),
     settings = new SettingsRepository(db),
@@ -95,6 +102,107 @@ function fixture() {
   return { db, repo, settings, input, calls, deps };
 }
 
+test('automatic follows resume five at a time on schedule across restarts without repeating discovery or completed actions', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-11T00:00:00.000Z') });
+  const f = fixture(), base = (await f.deps.x.home())[0]!;
+  const items = [
+    { ...base, userId: 'existing', following: true, post: { ...base.post, id: 'existing-post', author: 'existing' } },
+    ...Array.from({ length: 12 }, (_, i) => ({ ...base, userId: `target-${i + 1}`,
+      post: { ...base.post, id: `post-${i + 1}`, author: `author${i + 1}` } })),
+  ];
+  const effects: string[] = [], followed = new Set<string>();
+  let fetches = 0, analyses = 0;
+  const deps = { ...f.deps, x: { ...f.deps.x,
+    home: async () => { fetches++; return items; },
+    follow: async (_identity: unknown, id: string) => {
+      assert.equal(followed.has(id), false, 'a completed follow must never be replayed');
+      followed.add(id); effects.push(`follow:${id}`);
+      return { following: true, followedBy: false, created: true };
+    },
+    reply: async (_identity: unknown, id: string) => { effects.push(`reply:${id}`); return `reply-${id}`; },
+  }, evaluateBatch: async (condition: string, posts: SocialPost[]) => {
+    analyses++; return f.deps.evaluateBatch(condition, posts);
+  }, notify: async (_content: string, post: SocialPost) => { effects.push(`notify:${post.id}`); } };
+  const w = f.repo.save({ ...f.input, source: 'home', usernames: [] });
+  const interval = w.intervalMinutes * 60_000;
+  let service = new WorkflowService(deps);
+  const expectedEffects = (count: number) => ['notify:existing-post', ...Array.from({ length: count }, (_, i) =>
+    [`follow:target-${i + 1}`, `reply:post-${i + 1}`, `notify:post-${i + 1}`]).flat()];
+  const assertWaiting = (count: number, runId: string) => {
+    const run = service.runs()[0]!;
+    assert.deepEqual([run.id, run.status, run.scanned, run.aiMatched, run.matched, run.completed, run.skipped],
+      [runId, 'deferred', 13, 13, count, count + 1, 0]);
+    assert.deepEqual(effects, expectedEffects(count), 'finish the last new follow’s linked actions before deferring');
+    const checkpoint = f.repo.checkpoint(w.id)!;
+    assert.equal(checkpoint.run.status, 'deferred');
+    assert.equal(checkpoint.recordIds.length, 13);
+    const records = f.repo.checkpointRecords(checkpoint);
+    assert.ok(records.every(record => record.runId === runId));
+    assert.equal(records.filter(record => record.status === 'done').length, count + 1);
+    assert.deepEqual(records.filter(record => record.status === 'pending').map(record => record.post.id),
+      Array.from({ length: 12 - count }, (_, i) => `post-${count + i + 1}`));
+    assert.ok(records.filter(record => record.status === 'pending').every(record => record.actions.every(step => step.status === 'pending')));
+    assert.equal(f.repo.get(w.id)?.enabled, true);
+    assert.equal(f.repo.get(w.id)?.lastError, null);
+    assert.deepEqual([fetches, analyses], [1, 1]);
+    for (const attempt of [() => service.runOnce(w.id), () => service.retryPlan(w.id)]) {
+      assert.throws(attempt, error => error instanceof ValidationError && /定时/.test(error.message));
+    }
+    assert.deepEqual(effects, expectedEffects(count));
+  };
+  try {
+    await service.tick();
+    const original = service.runs()[0]!;
+    assertWaiting(5, original.id);
+
+    t.mock.timers.tick(interval - 1);
+    await service.tick();
+    assertWaiting(5, original.id);
+    await service.stop(); service = new WorkflowService({ ...deps, repository: new WorkflowRepository(f.db) });
+    assertWaiting(5, original.id);
+    await service.tick();
+    assertWaiting(5, original.id);
+
+    t.mock.timers.tick(1);
+    await service.tick();
+    assertWaiting(10, original.id);
+    assert.equal(service.runs()[0]?.startedAt, original.startedAt);
+
+    await service.stop(); service = new WorkflowService({ ...deps, repository: new WorkflowRepository(f.db) });
+    assertWaiting(10, original.id);
+    t.mock.timers.tick(interval - 1);
+    await service.tick();
+    assertWaiting(10, original.id);
+    t.mock.timers.tick(1);
+    await service.tick();
+    const complete = service.runs()[0]!;
+    assert.deepEqual([complete.id, complete.startedAt, complete.status, complete.scanned, complete.aiMatched,
+      complete.matched, complete.completed, complete.skipped], [original.id, original.startedAt, 'done', 13, 13, 12, 13, 0]);
+    assert.deepEqual(effects, expectedEffects(12));
+    assert.equal(f.repo.pending(w.id).length, 0);
+    assert.ok(f.repo.checkpointRecords(f.repo.checkpoint(w.id)!).every(record => record.status === 'done'));
+    assert.deepEqual([fetches, analyses], [1, 1]);
+    assert.equal(f.repo.get(w.id)?.enabled, true);
+    assert.equal(f.repo.get(w.id)?.lastError, null);
+  } finally { await service.stop(); f.db.close(); }
+});
+
+test('a round with exactly five new follows completes without an unnecessary deferred batch', async () => {
+  const f = fixture(), base = (await f.deps.x.home())[0]!;
+  const items = Array.from({ length: 5 }, (_, i) => ({ ...base, userId: `target-${i}`,
+    post: { ...base.post, id: `post-${i}`, author: `author${i}` } }));
+  const service = new WorkflowService({ ...f.deps, x: { ...f.deps.x, home: async () => items } });
+  const w = f.repo.save({ ...f.input, source: 'home', usernames: [] });
+  try {
+    await service.tick();
+    assert.deepEqual([service.runs()[0]?.status, service.runs()[0]?.matched, service.runs()[0]?.completed], ['done', 5, 5]);
+    assert.deepEqual(f.calls.filter(call => ['follow', 'reply', 'notify'].includes(call)),
+      Array.from({ length: 5 }, () => ['follow', 'reply', 'notify']).flat());
+    assert.equal(f.repo.pending(w.id).length, 0);
+    assert.equal(f.repo.checkpoint(w.id)?.run.status, 'done');
+  } finally { await service.stop(); f.db.close(); }
+});
+
 for (const failReply of [false, true]) test(`portrait reads start after workflow actions and keep working after ${failReply ? 'a reply failure' : 'success'}`, async () => {
   const f = fixture(), events: string[] = [], logs: TraceEntry[] = [];
   let now = 0, following = false;
@@ -123,7 +231,8 @@ for (const failReply of [false, true]) test(`portrait reads start after workflow
     await service.run(w.id);
     for (let i = 0; i < 20 && followingService.list(w.accountId)[0]?.summaryStatus !== 'done'; i++)
       await new Promise(resolve => setImmediate(resolve));
-    assert.equal(service.runs()[0]?.status, failReply ? 'failed' : 'done');
+    assert.equal(service.runs()[0]?.status, 'done');
+    assert.deepEqual(f.repo.records(w.id)[0]?.actions.map(step => step.status), ['done', failReply ? 'skipped' : 'done']);
     assert.equal(followingService.list(w.accountId)[0]?.summaryStatus, 'done');
     assert.deepEqual(events, ['home:0', 'match-ai:0', 'profile:0', 'follow:0', 'reply-ai:0',
       'reply:10000', 'finish:10000', 'profile:10000', 'portrait-ai:10000']);
@@ -284,7 +393,7 @@ test('home listeners send all eligible posts together and map shuffled AI result
     assert.equal(service.runs()[0]?.skipped, 2); assert.deepEqual(generated, ['203', '211']);
   } finally { await service.stop(); f.db.close(); }
 });
-test('live batch progress reports all AI decisions before actions and retains counts when a later action fails', async () => {
+test('live batch progress reports all AI decisions before actions and counts a record with only skipped actions', async () => {
   const f = fixture(), sample = (await f.deps.x.home())[0]!;
   const entries = Array.from({ length: 35 }, (_, i) => ({ ...sample, post: { ...sample.post, id: String(300 + i) } }));
   let releaseAI!: () => void, aiStarted!: () => void, releaseAction!: () => void, actionStarted!: () => void;
@@ -313,9 +422,10 @@ test('live batch progress reports all AI decisions before actions and retains co
     assert.deepEqual([snapshot.scanned, snapshot.aiMatched], [35, 2]);
     assert.deepEqual(snapshot.batch, { index: 1, total: 30, checked: 30, matched: 1, completed: 0 });
     releaseAction(); await running;
-    const failed = service.runs()[0]!;
-    assert.equal(failed.status, 'failed'); assert.deepEqual([failed.checked, failed.matched, failed.completed], [35, 2, 1]);
-    assert.deepEqual(failed.batch, { index: 2, total: 5, checked: 5, matched: 1, completed: 0 });
+    const finished = service.runs()[0]!;
+    assert.equal(finished.status, 'done');
+    assert.deepEqual([finished.checked, finished.matched, finished.completed, finished.skipped], [35, 2, 1, 1]);
+    assert.deepEqual(finished.batch, { index: 2, total: 5, checked: 5, matched: 1, completed: 0 });
     assert.equal(snapshot.completed, 0); assert.equal(snapshot.batch?.completed, 0);
   } finally { releaseAI(); releaseAction(); await service.stop(); f.db.close(); }
 });
@@ -342,7 +452,8 @@ test('a failed later home batch advances no progress and executes no partial act
     assert.equal(requests, 4); assert.equal(service.runs()[0]?.completed, 35); assert.equal(f.repo.records(w.id).length, 35);
   } finally { await service.stop(); f.db.close(); }
 });
-test('226 during the third reply retains batch counts and completed follows, pauses, and never resends claimed posts', async () => {
+test('226 during the third reply preserves the follow and continues other actions up to the scheduled follow limit', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-14T00:00:00.000Z') });
   const f = fixture(), sample = (await f.deps.x.home())[0]!;
   const entries = Array.from({ length: 18 }, (_, i) => ({ ...sample, userId: String(20 + i),
     post: { ...sample.post, id: String(300 + i), author: `author${i}` } }));
@@ -375,38 +486,42 @@ test('226 during the third reply retains batch counts and completed follows, pau
   try {
     await service.run(w.id);
     assert.equal(analyses, 1);
-    assert.deepEqual(requests, ['follow:20', 'reply:300', 'follow:21', 'reply:301', 'follow:22', 'reply:302']);
+    assert.deepEqual(requests, ['follow:20', 'reply:300', 'follow:21', 'reply:301', 'follow:22', 'reply:302',
+      'follow:23', 'reply:303', 'follow:24', 'reply:304']);
     const run = service.runs()[0]!;
-    assert.deepEqual([run.status, run.checked, run.matched, run.completed], ['failed', 18, 3, 2]);
+    assert.deepEqual([run.status, run.checked, run.matched, run.completed, run.skipped], ['deferred', 18, 5, 5, 0]);
     assert.deepEqual([run.scanned, run.aiMatched], [18, 6]);
-    assert.deepEqual(run.batch, { index: 1, total: 18, checked: 18, matched: 3, completed: 2 });
+    assert.deepEqual(run.batch, { index: 1, total: 18, checked: 18, matched: 5, completed: 5 });
     const failure = logs.find(entry => entry.event === 'http.response' && String(entry.data.responseBody).includes('226'))!;
     const sent = logs.find(entry => entry.event === 'http.request' && entry.context.requestId === failure.context.requestId)!;
     assert.match(String(sent.data.curl), /in_reply_to_tweet_id.*302/);
     assert.equal(sent.context.runId, run.id); assert.equal(sent.context.postId, '302');
     assert.equal(failure.data.status, 200);
     assert.equal(logs.at(-1)?.event, 'workflow.finish');
-    assert.equal(logs.at(-1)?.data.status, 'failed'); assert.equal(logs.at(-1)?.data.aiMatched, 6);
-    assert.match(run.error!, /回复 @author2（Post 302）失败.*代码 226.*自动化或垃圾内容.*不会自动重发/);
+    assert.equal(logs.at(-1)?.data.status, 'deferred'); assert.equal(logs.at(-1)?.data.aiMatched, 6);
+    assert.equal(run.error, null);
     const record = f.repo.records(w.id).find(r => r.post.id === '302')!;
-    assert.deepEqual(record.actions.map(step => step.status), ['done', 'uncertain', 'pending']);
-    assert.equal(record.actions[1]?.result, run.error);
-    assert.equal(f.calls.filter(call => call === 'notify').length, 2);
-    assert.equal(f.repo.get(w.id)?.enabled, false);
-    assert.equal(f.repo.get(w.id)?.lastError, run.error);
+    assert.deepEqual(record.actions.map(step => step.status), ['done', 'skipped', 'done']);
+    assert.match(record.actions[1]?.result ?? '', /代码 226.*自动化或垃圾内容/);
+    assert.equal(f.calls.filter(call => call === 'notify').length, 5);
+    assert.equal(f.repo.get(w.id)?.enabled, true);
+    assert.equal(f.repo.get(w.id)?.lastError, null);
     assert.equal(f.repo.get(w.id)?.lastSeenPostId, w.lastSeenPostId);
     assert.ok(f.repo.seen(w.id, '302'));
-    assert.ok(f.repo.seen(w.id, '303')); // Claimed with the durable queue, still pending action.
-    assert.deepEqual(f.repo.pending(w.id).map(r => r.post.id), ['303', '304', '305']);
+    assert.ok(f.repo.seen(w.id, '305')); // Claimed with the durable queue, still pending action.
+    assert.deepEqual(f.repo.pending(w.id).map(r => r.post.id), ['305']);
     await service.stop();
     service = new WorkflowService(deps);
     await service.tick();
-    assert.equal(requests.length, 6); // Restart cannot resume a paused workflow.
-    f.repo.save({ ...w, enabled: true }, w.id);
-    await service.run(w.id);
+    assert.equal(requests.length, 10);
+    t.mock.timers.tick(w.intervalMinutes * 60_000);
+    await service.tick();
+    assert.deepEqual(requests.slice(-2), ['follow:25', 'reply:305']);
+    assert.deepEqual([service.runs()[0]?.id, service.runs()[0]?.status, service.runs()[0]?.completed], [run.id, 'done', 6]);
+    assert.equal(analyses, 1);
     for (const sent of ['follow:20', 'reply:300', 'follow:21', 'reply:301', 'follow:22', 'reply:302'])
       assert.equal(requests.filter(request => request === sent).length, 1);
-    assert.equal(f.repo.records(w.id).find(entry => entry.id === record.id)?.status, 'uncertain');
+    assert.equal(f.repo.records(w.id).find(entry => entry.id === record.id)?.status, 'done');
   } finally { await service.stop(); f.db.close(); }
 });
 test("workflow reply Skill receives its account and target; preview never generates or replies", async () => {
@@ -424,22 +539,28 @@ test("workflow reply Skill receives its account and target; preview never genera
     assert.equal(f.repo.records(w.id)[0]?.status, 'done');
   } finally { f.db.close(); }
 });
-test("ambiguous external failure pauses workflow and does not repeat a successful follow or failed reply", async () => {
+test('an ambiguous reply failure continues notification and blocks the same reply after restart', async () => {
   const f = fixture();
   f.deps.x.reply = async () => {
     f.calls.push("reply");
     throw new Error("connection reset");
   };
-  const service = new WorkflowService(f.deps),
-    w = f.repo.save(f.input);
-  await service.run(w.id);
-  assert.equal(f.repo.get(w.id)?.enabled, false);
-  assert.equal(f.repo.records(w.id)[0]?.status, "uncertain");
-  assert.ok(!f.calls.includes("notify"));
-  f.repo.save({ ...f.input, enabled: true }, w.id);
-  await service.run(w.id);
-  assert.equal(f.calls.filter((c) => c === "reply").length, 1);
-  f.db.close();
+  const w = f.repo.save({ ...f.input, actions: [{ type: 'reply', mode: 'text', text: 'hello' }, { type: 'notify', content: '' }] });
+  let service = new WorkflowService(f.deps);
+  try {
+    await service.run(w.id);
+    assert.equal(f.repo.get(w.id)?.enabled, true);
+    const record = f.repo.records(w.id)[0]!;
+    assert.equal(record.status, 'done');
+    assert.deepEqual(record.actions.map(step => step.status), ['skipped', 'done']);
+    assert.equal(record.actions[0]?.outcomeUncertain, true);
+    assert.match(record.actions[0]?.result ?? '', /connection reset/);
+    assert.deepEqual(f.calls.filter(c => c === 'reply' || c === 'notify'), ['reply', 'notify']);
+    await service.stop(); service = new WorkflowService(f.deps);
+    await service.run(w.id);
+    assert.deepEqual(f.calls.filter(c => c === 'reply' || c === 'notify'), ['reply', 'notify']);
+    assert.equal(f.repo.records(w.id)[0]?.status, 'skipped');
+  } finally { await service.stop(); f.db.close(); }
 });
 test('a stale follow response is verified before subsequent workflow actions; unavailable confirmation never queues another follow', async () => {
   for (const blockedConfirmation of [false, true]) {
@@ -678,14 +799,18 @@ test("old listener conditions and outreach actions are retained as inactive work
   db.close();
 });
 
-test("a follow that is not confirmed stops the following reply", async () => {
+test('an unconfirmed follow skips the linked reply and continues notification', async () => {
   const f = fixture();
   f.deps.x.follow = async () => ({ following: false, followedBy: false });
   const w = f.repo.save(f.input);
-  await new WorkflowService(f.deps).run(w.id);
-  assert.equal(f.repo.get(w.id)?.enabled, false);
-  assert.ok(!f.calls.includes("reply"));
-  f.db.close();
+  const service = new WorkflowService(f.deps);
+  try {
+    await service.run(w.id);
+    assert.equal(f.repo.get(w.id)?.enabled, true);
+    assert.deepEqual(f.repo.records(w.id)[0]?.actions.map(step => step.status), ['skipped', 'skipped', 'done']);
+    assert.ok(!f.calls.includes('reply'));
+    assert.ok(f.calls.includes('notify'));
+  } finally { await service.stop(); f.db.close(); }
 });
 
 test("run once rereads the full latest window while paused and deduplicates successful actions", async () => {
@@ -736,9 +861,9 @@ test("manual and scheduled requests share one execution, including while evaluat
   } finally { release(); await service.stop(); f.db.close(); }
 });
 
-test("run once reports external failure and does not retry an uncertain action", async () => {
+test('run once pauses on an account failure and does not retry an uncertain action', async () => {
   const f = fixture();
-  f.deps.x.reply = async () => { f.calls.push("reply"); throw new Error("connection reset"); };
+  f.deps.x.reply = async () => { f.calls.push('reply'); throw uncertainAccountFailure('connection reset'); };
   const w = f.repo.save({ ...f.input, enabled: false }), service = new WorkflowService(f.deps);
   try {
     service.runOnce(w.id);
@@ -751,6 +876,21 @@ test("run once reports external failure and does not retry an uncertain action",
     service.runOnce(w.id);
     await service.run(w.id);
     assert.equal(f.calls.filter(c => c === "reply").length, 1);
+  } finally { await service.stop(); f.db.close(); }
+});
+
+test('shutdown during follow verification keeps the claimed step uncertain and stops later actions', async () => {
+  const f = fixture();
+  f.deps.x.follow = async () => {
+    throw new Error('关注请求已发送，核对未完成', { cause: new XRequestQueueClosedError('服务正在停止') });
+  };
+  const w = f.repo.save(f.input), service = new WorkflowService(f.deps);
+  try {
+    await service.run(w.id);
+    assert.equal(service.runs()[0]?.status, 'cancelled');
+    const record = f.repo.checkpointRecords(f.repo.checkpoint(w.id)!)[0]!;
+    assert.deepEqual(record.actions.map(step => step.status), ['uncertain', 'pending', 'pending']);
+    assert.ok(!f.calls.includes('reply') && !f.calls.includes('notify'));
   } finally { await service.stop(); f.db.close(); }
 });
 
@@ -848,13 +988,52 @@ function retryInput(service: WorkflowService, id: string, confirmUncertain = fal
   return { runId: plan.run?.id, revision: plan.revision, configuration: plan.configuration, recordIds: plan.records.map(r => r.id), restoreEnabled: plan.restoreEnabled, confirmUncertain };
 }
 
+test('retrying a saved uncertain like skips it when X still returns no explicit state and continues the queue', async () => {
+  const f = fixture(), first = (await f.deps.x.home())[0]!;
+  const second = { ...first, post: { ...first.post, id: '101' } };
+  const writes: string[] = [], notifications: string[] = [];
+  const deps = { ...f.deps, x: { ...f.deps.x, home: async () => [first, second],
+    likeState: async (_identity: unknown, postId: string) => {
+      if (postId === '100' && writes.includes(postId))
+        throw new Error('X 未返回目标帖子的明确点赞状态，不能重发点赞');
+      return false;
+    },
+    like: async (_identity: unknown, postId: string) => {
+      writes.push(postId);
+      if (postId === '100') throw uncertainAccountFailure('点赞请求的结果待核对');
+    },
+  }, notify: async (_content: string, post: SocialPost) => { notifications.push(post.id); } };
+  const w = f.repo.save({ ...f.input, source: 'home', usernames: [],
+    actions: [{ type: 'like', probability: 100 }, { type: 'notify', content: '' }] });
+  let service = new WorkflowService(deps);
+  try {
+    await service.run(w.id);
+    const paused = service.runs()[0]!;
+    assert.equal(paused.status, 'failed');
+    assert.equal(f.repo.likeState('1', '100'), 'uncertain');
+    assert.deepEqual(writes, ['100']);
+    assert.deepEqual(notifications, []);
+
+    await service.stop(); service = new WorkflowService(deps);
+    service.retryOnce(w.id, retryInput(service, w.id)); await service.run(w.id);
+    const original = f.repo.records(w.id).find(record => record.post.id === '100')!;
+    assert.deepEqual(original.actions.map(step => step.status), ['skipped', 'done']);
+    assert.match(original.actions[0]?.result ?? '', /未返回目标帖子的明确点赞状态/);
+    assert.equal(f.repo.likeState('1', '100'), 'uncertain');
+    assert.deepEqual(writes, ['100', '101']);
+    assert.deepEqual(notifications, ['100', '101']);
+    assert.deepEqual([service.runs()[0]?.id, service.runs()[0]?.status, service.runs()[0]?.completed], [paused.id, 'done', 2]);
+    assert.equal(f.repo.get(w.id)?.enabled, true);
+  } finally { await service.stop(); f.db.close(); }
+});
+
 test('whole-round recovery persists every hit before actions and keeps original counters across two retries and restarts', async () => {
   const f = fixture();
   const base = (await f.deps.x.home())[0]!;
   const items = Array.from({ length: 20 }, (_, i) => ({ ...base, userId: `target-${i}`,
     post: { ...base.post, id: String(100 + i), author: `author${i}` } }));
   const w = f.repo.save({ ...f.input, source: 'home', usernames: [], actions: [{ type: 'follow' }, { type: 'reply', mode: 'skill' }] });
-  let fetches = 0, analyses = 0, draftFailure = true, followFailure = true;
+  let fetches = 0, analyses = 0, replyLimited = true, followLimited = true;
   const following = new Set<string>();
   const effects: string[] = [];
   const deps = { ...f.deps, x: { ...f.deps.x,
@@ -865,40 +1044,40 @@ test('whole-round recovery persists every hit before actions and keeps original 
       // Even at the first side effect, the remaining hits and ALL decisions must be durable.
       assert.equal(f.repo.records(w.id).length, 3);
       assert.ok(items.every(item => f.repo.seen(w.id, item.post.id)));
+      if (id === 'target-2' && followLimited) throw new AccountRequestLimitError('账号', 'follow', 1, 1, '2099-01-01');
       effects.push(`follow:${id}`);
-      if (id === 'target-2' && followFailure) throw new Error('network lost');
       following.add(id);
       return { following: true, followedBy: false };
     },
-    reply: async (_identity: unknown, id: string) => { effects.push(`reply:${id}`); return `reply-${id}`; },
+    reply: async (_identity: unknown, id: string) => {
+      if (id === '101' && replyLimited) throw new AccountRequestLimitError('账号', 'reply', 1, 1, '2099-01-01');
+      effects.push(`reply:${id}`); return `reply-${id}`;
+    },
   }, evaluateBatch: async (_condition: string, posts: SocialPost[]) => {
     analyses++; return posts.map((post, i) => ({ postId: post.id, matched: i < 3, message: 'match' }));
-  }, generateReply: async (_account: string, post: SocialPost) => {
-    if (post.id === '101' && draftFailure) throw new Error('AI temporarily unavailable');
-    return 'draft';
-  } };
+  }, generateReply: async () => 'draft' };
   let service = new WorkflowService(deps);
   try {
     await service.run(w.id);
     const original = service.runs()[0]!;
     assert.deepEqual([original.scanned, original.aiMatched, original.completed], [20, 3, 1]);
-    assert.deepEqual(f.repo.records(w.id).map(r => r.status), ['pending', 'failed', 'done']);
+    assert.deepEqual(f.repo.records(w.id).map(r => r.status), ['pending', 'pending', 'done']);
     assert.ok(f.repo.records(w.id).every(r => r.runId === original.id));
     await service.stop(); service = new WorkflowService(deps);
     assert.deepEqual(service.runs()[0], original);
     const plan = service.retryPlan(w.id);
     assert.deepEqual(plan.records.map(r => r.post.id), ['101', '102']);
     const stale = retryInput(service, w.id);
-    draftFailure = false;
+    replyLimited = false;
     service.retryOnce(w.id, stale); await service.run(w.id);
     assert.deepEqual([service.runs()[0]?.id, service.runs()[0]?.startedAt], [original.id, original.startedAt]);
     assert.deepEqual([service.runs()[0]?.scanned, service.runs()[0]?.aiMatched, service.runs()[0]?.completed], [20, 3, 2]);
     assert.throws(() => service.retryOnce(w.id, stale), /已变化/);
-    await service.stop(); service = new WorkflowService(deps); followFailure = false;
+    await service.stop(); service = new WorkflowService(deps); followLimited = false;
     service.retryOnce(w.id, retryInput(service, w.id)); await service.run(w.id);
     assert.deepEqual([fetches, analyses], [1, 1]);
     assert.deepEqual([service.runs()[0]?.id, service.runs()[0]?.status, service.runs()[0]?.scanned, service.runs()[0]?.aiMatched, service.runs()[0]?.completed], [original.id, 'done', 20, 3, 3]);
-    assert.deepEqual(effects, ['follow:target-0', 'reply:100', 'follow:target-1', 'reply:101', 'follow:target-2', 'follow:target-2', 'reply:102']);
+    assert.deepEqual(effects, ['follow:target-0', 'reply:100', 'follow:target-1', 'reply:101', 'follow:target-2', 'reply:102']);
     assert.equal(f.repo.get(w.id)?.lastError, null); assert.equal(f.repo.get(w.id)?.enabled, true);
     await service.stop(); service = new WorkflowService(deps);
     assert.equal(service.runs()[0]?.completed, 3);
@@ -931,11 +1110,14 @@ test('checkpoint publication rolls back all hits and seen IDs if any record cann
 
 test('restart recovers the complete queue beyond the 100-row history view and can finalize an already completed queue', async () => {
   const f = fixture(), base = (await f.deps.x.home())[0]!;
-  const w = f.repo.save({ ...f.input, source: 'home', usernames: [], actions: [{ type: 'notify', content: '' }] });
+  const w = f.repo.save({ ...f.input, source: 'home', usernames: [], actions: [{ type: 'reply', mode: 'text', text: 'hello' }] });
   let fail = true, fetches = 0, effects = 0;
   const deps = { ...f.deps, x: { ...f.deps.x, home: async () => {
     fetches++; return Array.from({ length: 120 }, (_, i) => ({ ...base, post: { ...base.post, id: String(100 + i) } }));
-  } }, notify: async () => { if (fail) throw new Error('mock failure'); effects++; } };
+  }, reply: async () => {
+    if (fail) throw new AccountRequestLimitError('账号', 'reply', 1, 1, '2099-01-01');
+    effects++; return 'sent';
+  } } };
   let service = new WorkflowService(deps);
   try {
     await service.run(w.id);
@@ -946,7 +1128,7 @@ test('restart recovers the complete queue beyond the 100-row history view and ca
     await service.stop(); service = new WorkflowService(deps);
     assert.equal(service.retryPlan(w.id).records.length, 120);
     fail = false;
-    service.retryOnce(w.id, retryInput(service, w.id, true)); await service.run(w.id);
+    service.retryOnce(w.id, retryInput(service, w.id)); await service.run(w.id);
     assert.equal(effects, 120); assert.equal(fetches, 1); assert.equal(service.runs()[0]?.completed, 120);
     const completed = f.repo.checkpoint(w.id)!;
     completed.run.status = 'running'; f.repo.saveCheckpoint(completed);
@@ -964,7 +1146,7 @@ for (const applied of [false, true]) test(`manual retry reconciles an uncertain 
   const tracked = new FollowingService(followingRepo, f.settings, {
     identity: f.deps.x.identity,
     profile: async () => ({ account: { id: '2', username: 'author', name: 'Author', bio: '', fetchedAt: '' }, following, followedBy: false }),
-    follow: async () => { writes++; following = writes > 1 || applied; if (writes === 1) throw new Error('fetch failed'); return { following: true, followedBy: false }; },
+    follow: async () => { writes++; following = writes > 1 || applied; if (writes === 1) throw uncertainAccountFailure('fetch failed'); return { following: true, followedBy: false }; },
     unfollow: async () => { throw new Error('unexpected unfollow'); },
   }, async () => ({ summary: 'fixture', summaryEvidence: [] }));
   const deps = { ...f.deps, deferPortraits: tracked.deferPortraits.bind(tracked),
@@ -1003,7 +1185,7 @@ for (const mode of ['already_following', 'opt_out', 'profile_failure', 'other_ac
         reads++; if (retrying && mode === 'profile_failure') throw new Error('profile unavailable');
         return { account: { id: '2', username: 'author', name: 'Author', bio: '', fetchedAt: '' }, following: retrying && mode === 'already_following', followedBy: false };
       },
-      follow: async () => { writes++; throw new Error('fetch failed'); },
+      follow: async () => { writes++; throw uncertainAccountFailure('fetch failed'); },
       unfollow: async () => { throw new Error('unexpected unfollow'); },
     }, async () => ({ summary: 'fixture', summaryEvidence: [] }));
     const service = new WorkflowService({ ...f.deps, deferPortraits: tracked.deferPortraits.bind(tracked), x: { ...f.deps.x,
@@ -1020,9 +1202,9 @@ for (const mode of ['already_following', 'opt_out', 'profile_failure', 'other_ac
       }
       service.retryOnce(w.id, retryInput(service, w.id)); await service.run(w.id);
       assert.equal(writes, 1); assert.ok(!f.calls.includes('reply')); assert.equal(f.calls.includes('notify'), mode === 'already_following');
-      const failed = mode === 'profile_failure' || mode === 'other_actor';
+      const failed = mode === 'other_actor';
       assert.equal(service.runs()[0]?.status, failed ? 'failed' : 'done');
-      assert.equal(f.repo.records(w.id)[0]?.status, failed ? (mode === 'other_actor' ? 'failed' : 'uncertain') : mode === 'already_following' ? 'done' : 'skipped');
+      assert.equal(f.repo.records(w.id)[0]?.status, failed ? 'pending' : mode === 'already_following' ? 'done' : 'skipped');
       assert.equal(f.repo.get(w.id)?.enabled, !failed);
       if (mode === 'opt_out' || mode === 'other_actor') assert.equal(reads, 1);
     } finally { await service.stop(); await tracked.stop(); f.db.close(); }
@@ -1034,7 +1216,7 @@ test('manual reply retry needs explicit confirmation, retains draft, skips succe
   const sent: string[] = [];
   const service = new WorkflowService({ ...f.deps, generateReply: async () => { generations++; return 'the original draft'; },
     x: { ...f.deps.x, reply: async (_identity, _postId, text) => { attempts++; sent.push(text);
-      if (attempts === 1) throw new Error('connection reset'); await gate.promise; return '200'; } } });
+      if (attempts === 1) throw uncertainAccountFailure('connection reset'); await gate.promise; return '200'; } } });
   const w = f.repo.save({ ...f.input, actions: [{ type: 'follow' }, { type: 'notify', content: '' }, { type: 'reply', mode: 'skill' }] });
   try {
     await service.run(w.id);
@@ -1052,15 +1234,21 @@ test('manual reply retry needs explicit confirmation, retains draft, skips succe
   } finally { gate.resolve(); await service.stop(); f.db.close(); }
 });
 
-for (const enabled of [true, false]) test(`safe AI retry preserves the original schedule choice (${enabled}) across repeated failures`, async () => {
+for (const enabled of [true, false]) test(`retry after losing login preserves the original schedule choice (${enabled})`, async () => {
   const f = fixture(); let attempts = 0;
-  const service = new WorkflowService({ ...f.deps, generateReply: async () => {
-    if (++attempts < 3) throw new Error('AI timeout'); return 'new reply';
+  const service = new WorkflowService({ ...f.deps, generateReply: async () => 'new reply', x: { ...f.deps.x,
+    reply: async () => {
+      if (++attempts < 3) throw new XAuthenticationError('X 登录失效');
+      return f.deps.x.reply();
+    },
   } });
   const w = f.repo.save({ ...f.input, enabled, actions: [{ type: 'follow' }, { type: 'reply', mode: 'skill' }] });
   try {
     await service.run(w.id, true);
     for (let i = 0; i < 2; i++) {
+      assert.equal(service.runs()[0]?.status, 'failed');
+      assert.equal(f.repo.get(w.id)?.enabled, false);
+      assert.deepEqual(f.repo.records(w.id)[0]?.actions.map(step => step.status), ['done', 'pending']);
       assert.equal(retryInput(service, w.id).restoreEnabled, enabled);
       service.retryOnce(w.id, retryInput(service, w.id)); await service.run(w.id);
     }
@@ -1099,7 +1287,7 @@ test('retry rejects changed configuration and retains the original randomly sele
   let random = 0, attempts = 0;
   const ids: string[] = [];
   const service = new WorkflowService({ ...f.deps, random: () => random,
-    x: { ...f.deps.x, follow: async identity => { ids.push(identity.cookieId); if (++attempts === 1) throw new Error('fetch failed'); return { following: true, followedBy: false }; } } });
+    x: { ...f.deps.x, follow: async identity => { ids.push(identity.cookieId); if (++attempts === 1) throw new XAuthenticationError('X 登录失效'); return { following: true, followedBy: false }; } } });
   const w = f.repo.save({ ...f.input, accountId: RANDOM_WORKFLOW_ACCOUNT, actions: [{ type: 'follow' }] });
   try {
     await service.run(w.id); random = 0.99;
@@ -1115,12 +1303,12 @@ test('retry rejects changed configuration and retains the original randomly sele
 test('obsolete failures from a previous configuration do not block retrying the current failure', async () => {
   const f = fixture(); let attempts = 0;
   const service = new WorkflowService({ ...f.deps, x: { ...f.deps.x,
-    follow: async () => { if (++attempts === 1) throw new Error('current failure'); return { following: true, followedBy: false }; } } });
+    follow: async () => { if (++attempts === 1) throw new XAuthenticationError('current failure'); return { following: true, followedBy: false }; } } });
   const w = f.repo.save({ ...f.input, actions: [{ type: 'follow' }] });
   try {
     await service.run(w.id);
     const current = f.repo.records(w.id)[0]!;
-    f.repo.record({ ...current, id: 'old-record', resume: { ...current.resume!, configuration: 'old-configuration' },
+    f.repo.record({ ...current, id: 'old-record', status: 'uncertain', resume: { ...current.resume!, configuration: 'old-configuration' },
       actions: [{ type: 'follow', status: 'uncertain', result: 'previous failure' }] });
     const input = retryInput(service, w.id);
     assert.deepEqual(input.recordIds, [current.id]);
@@ -1130,16 +1318,17 @@ test('obsolete failures from a previous configuration do not block retrying the 
   } finally { await service.stop(); f.db.close(); }
 });
 
-test('retry keeps the configured order when a failed notification precedes an unsent follow', async () => {
-  const f = fixture(), order: string[] = []; let failed = true;
+test('a skipped notification does not prevent a subsequent follow', async () => {
+  const f = fixture(), order: string[] = [];
   const service = new WorkflowService({ ...f.deps,
-    notify: async () => { order.push('notify'); if (failed) throw new Error('notification failed'); },
+    notify: async () => { order.push('notify'); throw new Error('notification failed'); },
     x: { ...f.deps.x, follow: async () => { order.push('follow'); return { following: true, followedBy: false }; } } });
   const w = f.repo.save({ ...f.input, actions: [{ type: 'notify', content: '' }, { type: 'follow' }] });
   try {
-    await service.run(w.id); failed = false;
-    service.retryOnce(w.id, retryInput(service, w.id, true)); await service.run(w.id);
-    assert.deepEqual(order, ['notify', 'notify', 'follow']);
+    await service.run(w.id);
+    assert.deepEqual(order, ['notify', 'follow']);
     assert.equal(service.runs()[0]?.status, 'done');
+    assert.deepEqual(f.repo.records(w.id)[0]?.actions.map(step => step.status), ['skipped', 'done']);
+    assert.equal(f.repo.records(w.id)[0]?.actions[0]?.outcomeUncertain, true);
   } finally { await service.stop(); f.db.close(); }
 });

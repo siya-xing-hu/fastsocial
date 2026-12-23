@@ -119,6 +119,26 @@ test('target-language tweets are skipped, canonical tweet text needs no direct s
   assert.deepEqual(f.requests, ['Direct text', 'Nested text']);
 });
 
+test('the live bare article layout and legacy tweetText both show a translation on hover', async t => {
+  const f = fixture(t);
+  f.doc.body.innerHTML = post('Legacy tweetText') +
+    '<article><div lang="en"><span>Live article text</span></div></article>' +
+    '<div lang="en">Unrelated page text</div>';
+
+  f.translator.scan(); await wait();
+  assert.deepEqual(f.requests, ['Legacy tweetText', 'Live article text']);
+  const legacy = f.doc.querySelector('[data-testid="tweetText"]')!;
+  f.hover(legacy);
+  assert.equal(f.visible(), '译文：Legacy tweetText');
+  f.leave(legacy);
+  const live = f.doc.querySelector('article:not([role]) > div[lang]')!;
+  f.hover(live);
+  assert.equal(f.visible(), '译文：Live article text');
+  f.leave(live);
+  f.hover(f.doc.querySelector('body > div[lang]')!);
+  assert.equal(f.visible(), '');
+});
+
 test('dismissing hover while a request is in flight does not reopen the tooltip when it completes', async t => {
   let resolve!: (text: string) => void;
   const f = fixture(t, () => new Promise(done => { resolve = done; }));

@@ -5,6 +5,7 @@ import test from "node:test";
 import { openDatabase } from "../../db/database.ts";
 import { SettingsRepository } from "../../repositories/settings-repository.ts";
 import { XClient } from "./x-client.ts";
+import { getXAccountFailure, XAuthenticationError, XAccountIdentityError, XRateLimitError, xRateLimitRetryAt } from './errors.ts';
 
 const fixture = readFileSync(
   new URL("./__fixtures__/user-timeline.json", import.meta.url),
@@ -281,4 +282,79 @@ test('random Cookie selection has no usage balancing and retries at most once wi
   assert.notEqual(used[2], used[3]);
   assert.deepEqual(settings.getX().cookies.map(cookie => cookie.status), ['valid', 'unchecked', 'unchecked']);
   database.close();
+});
+
+test('X reads expose only explicit authentication and rate-limit signals as account failures', async () => {
+  const resetAt = 4_102_444_800_000;
+  const cases = [
+    { response: () => new Response('<html>Login required</html>', { status: 401 }), kind: 'authentication' },
+    { response: () => Response.json({ errors: [{ code: 32 }] }, { status: 403 }), kind: 'authentication' },
+    { response: () => Response.json({ errors: [{ extensions: { code: '89' } }] }), kind: 'authentication' },
+    { response: () => new Response('Too many requests', { status: 429, headers: { 'x-rate-limit-reset': String(resetAt / 1000) } }), kind: 'rate_limit' },
+    { response: () => Response.json({ errors: [{ extensions: { code: '88' } }] }, { headers: { 'retry-after': new Date(resetAt).toUTCString() } }), kind: 'rate_limit' },
+    { response: () => Response.json({ errors: [{ code: 200, message: 'Forbidden target' }] }, { status: 403 }), kind: undefined },
+    { response: () => Response.json({ errors: [{ code: 50, message: 'User not found' }] }, { status: 404 }), kind: undefined },
+    { response: () => Response.json({ errors: [{ code: 131, message: 'Invalid or expired token' }] }), kind: undefined },
+    { response: () => Response.json({ errors: [{ code: 226 }] }), kind: undefined },
+  ];
+  for (const scenario of cases) {
+    const db = openDatabase(':memory:'), settings = new SettingsRepository(db);
+    settings.update({ x: { cookies: [{ id: 'selected', name: 'Selected', enabled: true, cookie: 'auth_token=fake; ct0=fake' }] } });
+    let sends = 0;
+    const client = new XClient(settings, new XRequestQueue({ intervalMs: 0 }), async url => {
+      assert.ok(String(url).includes('/UserByScreenName?')); sends++; return scenario.response();
+    });
+    try {
+      await assert.rejects(client.fetchAccount('target', 'selected'), error => {
+        const failure = getXAccountFailure(error);
+        assert.equal(failure?.kind, scenario.kind);
+        if (failure) assert.equal(failure.writeResultUncertain, false);
+        if (scenario.kind === 'authentication') assert.ok(error instanceof XAuthenticationError);
+        if (failure?.kind === 'rate_limit') {
+          assert.ok(error instanceof XRateLimitError); assert.equal(failure.retryAt, resetAt);
+        }
+        return true;
+      });
+      assert.equal(sends, 1);
+      assert.equal(settings.getX().cookies[0]?.status === 'invalid', scenario.kind === 'authentication');
+    } finally { db.close(); }
+  }
+});
+
+test('X rate limits do not rotate accounts and missing selected accounts retain an identity failure', async () => {
+  const db = openDatabase(':memory:'), settings = new SettingsRepository(db);
+  settings.update({ x: { cookies: ['one', 'two'].map(id => ({ id, name: id, enabled: true, cookie: `auth_token=${id}; ct0=fake` })) } });
+  let sends = 0;
+  const client = new XClient(settings, new XRequestQueue({ intervalMs: 0 }), async url => {
+    assert.ok(String(url).includes('/UserByScreenName?')); sends++; return new Response('', { status: 429 });
+  });
+  try {
+    await assert.rejects(client.fetchAccount('target'), error => {
+      assert.deepEqual(getXAccountFailure(error), { kind: 'rate_limit', retryAt: null, writeResultUncertain: false });
+      return true;
+    });
+    await assert.rejects(client.fetchAccount('target', 'missing'), error => {
+      assert.ok(error instanceof XAccountIdentityError);
+      assert.deepEqual(getXAccountFailure(error), { kind: 'identity', writeResultUncertain: false });
+      return true;
+    });
+    assert.equal(sends, 1);
+    assert.ok(settings.getX().cookies.every(cookie => cookie.status !== 'invalid'));
+  } finally { db.close(); }
+});
+
+test('rate-limit timestamps reject malformed headers and values outside the JavaScript Date range', t => {
+  const now = Date.parse('2026-12-14T00:00:00Z');
+  t.mock.method(Date, 'now', () => now);
+  const invalidHeaders: Record<string, string>[] = [
+    {}, { 'x-rate-limit-reset': '8640000000001' }, { 'x-rate-limit-reset': '1e309' },
+    { 'retry-after': '8640000000000' }, { 'retry-after': 'invalid' },
+    { 'x-rate-limit-reset': '999999999999999999999999999999999999999', 'retry-after': '-1' },
+  ];
+  for (const headers of invalidHeaders) assert.equal(xRateLimitRetryAt(new Headers(headers)), null);
+  assert.equal(xRateLimitRetryAt(new Headers({ 'x-rate-limit-reset': '8640000000001', 'retry-after': '60' })), now + 60_000);
+  assert.equal(xRateLimitRetryAt(new Headers({ 'x-rate-limit-reset': String((now + 120_000) / 1000), 'retry-after': '60' })), now + 120_000);
+  for (const retryAt of [null, NaN, Infinity, -1, 8_640_000_000_000_001]) {
+    assert.deepEqual(getXAccountFailure(new XRateLimitError(retryAt)), { kind: 'rate_limit', retryAt: null, writeResultUncertain: false });
+  }
 });

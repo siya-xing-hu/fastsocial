@@ -16,7 +16,7 @@ import { randomString, retry } from "../utils/kit";
 import { translate } from "../utils/translate";
 import { addTabListener } from "./listener";
 import { LocalServiceError, localServiceClient } from "./local-service-client";
-import { openAssistantPanel } from "../assistant/open-panel";
+import { configureAssistantPanel, isAssistantTab, openAssistantPanel } from "../assistant/open-panel";
 
 // 跟踪已就绪的标签页
 export const readyTabs = new Set<number>();
@@ -30,7 +30,7 @@ export function init() {
 
   chrome.commands.onCommand.addListener((command, tab) => {
     if (command === "open-assistant") {
-      void openAssistantPanel('toggle', tab).catch(log_error);
+      void openAssistantPanel(tab).catch(log_error);
       return;
     }
     if (command !== "open-options") {
@@ -42,6 +42,19 @@ export function init() {
         log_error("打开 Fast Social 设置失败", chrome.runtime.lastError.message);
       }
     });
+  });
+
+  const configureExistingAssistantTabs = () => {
+    void chrome.tabs.query({ url: ["https://x.com/*", "https://*.x.com/*"] })
+      .then(tabs => Promise.all(tabs.filter(tab => isAssistantTab(tab.url)).map(configureAssistantPanel)))
+      .catch(log_error);
+  };
+  chrome.runtime.onInstalled.addListener(configureExistingAssistantTabs);
+  chrome.runtime.onStartup.addListener(configureExistingAssistantTabs);
+  chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+    if (changeInfo.url) {
+      void configureAssistantPanel({ id: tabId, url: changeInfo.url }).catch(log_error);
+    }
   });
 
   // 监听标签页关闭事件
@@ -85,6 +98,9 @@ export function init() {
         case RuntimeMessageTypeEnum.CONTENT_SCRIPT_READY:
           if (sender.tab?.id) {
             readyTabs.add(sender.tab.id);
+            if (isAssistantTab(sender.tab.url)) {
+              void configureAssistantPanel(sender.tab).catch(log_error);
+            }
           }
           sendResponse({ is_ok: true });
           break;

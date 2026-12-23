@@ -1,6 +1,7 @@
 import type { SocialPost } from "./social.ts";
 export const RANDOM_WORKFLOW_ACCOUNT = "random";
 export const MAX_WORKFLOW_PAGES = 5;
+export const MAX_WORKFLOW_FOLLOWS = 5;
 export type WorkflowAction =
   | { type: "follow" }
   | { type: "like"; probability: number }
@@ -65,6 +66,8 @@ export interface WorkflowRecord {
     status: "pending" | "running" | "done" | "failed" | "uncertain" | "skipped";
     result?: string;
     newlyFollowed?: boolean;
+    /** A skipped send may have reached the destination. Preserve its replay guard across rounds. */
+    outcomeUncertain?: boolean;
     /** Retain the exact draft for an explicitly confirmed manual resend. */
     replyText?: string;
   }>;
@@ -110,7 +113,7 @@ export interface WorkflowRun {
   accountName?: string;
   /** Filtering mode captured for this run, independent of later workflow edits. */
   aiFilterEnabled?: boolean;
-  status: "running" | "done" | "failed" | "cancelled" | "limited";
+  status: "running" | "done" | "failed" | "cancelled" | "limited" | "deferred";
   phase?: "fetch" | "analyze" | "learn" | "review" | "actions";
   batch?: { index: number; total: number; checked: number; matched: number; completed: number };
   /** Unique posts inspected this run, including posts excluded before AI evaluation. */

@@ -19,9 +19,15 @@ export function registerFollowingRoutes(app: FastifyInstance, service: Following
     if (typeof req.body?.enabled !== 'boolean') throw new ValidationError('同步开关状态无效');
     return { ok: true, data: service.configureSync(req.params.accountId, req.body.enabled) };
   });
-  app.post<{ Params: { accountId: string } }>('/api/accounts/:accountId/following/sync', async req => ({
-    ok: true, data: service.syncNow(req.params.accountId),
-  }));
+  app.post<{ Params: { accountId: string }; Body: { fromStart?: unknown } }>('/api/accounts/:accountId/following/sync', async req => {
+    const body = req.body;
+    if (body !== undefined && (!body || typeof body !== 'object' || Array.isArray(body)
+      || Object.keys(body).some(key => key !== 'fromStart')
+      || (body.fromStart !== undefined && typeof body.fromStart !== 'boolean'))) {
+      throw new ValidationError('从头执行参数必须为布尔值');
+    }
+    return { ok: true, data: service.syncNow(req.params.accountId, body?.fromStart === true) };
+  });
   app.delete<{ Params: { accountId: string; id: string } }>('/api/accounts/:accountId/following/:id', async req => {
     await service.deleteRecord(req.params.accountId, req.params.id);
     return { ok: true, data: { deleted: true } };

@@ -272,3 +272,54 @@ test('AI test and chat routes reject blank model output and preserve nonblank te
     assert.equal(requests, 5);
   } finally { await app.close(); }
 });
+
+test('AI service test and chat routes support models restricted to the default temperature', async () => {
+  const endpoint = 'https://ai.example/default-temperature/chat/completions';
+  const content = '使用模型默认参数成功';
+  let requests = 0;
+  const app = createApp({
+    startScheduler: false,
+    xRequestQueue: new XRequestQueue({ intervalMs: 0 }),
+    fetchImpl: async (url, init) => {
+      assert.equal(String(url), endpoint);
+      requests++;
+      const body = JSON.parse(String(init?.body));
+      if (body.temperature !== undefined && body.temperature !== 1) {
+        return Response.json({ error: {
+          message: "Unsupported value: 'temperature' does not support 0.2 with this model. Only the default (1) value is supported.",
+          type: 'invalid_request_error', param: 'temperature', code: 'unsupported_value',
+        } }, { status: 400 });
+      }
+      return new Response([
+        `data: ${JSON.stringify({ choices: [{ delta: { content } }] })}`,
+        'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}',
+        'data: [DONE]', '',
+      ].join('\n\n'), { headers: { 'content-type': 'text/event-stream' } });
+    },
+  });
+  try {
+    const saved = await app.inject({ method: 'PUT', url: '/api/settings', payload: { ai: {
+      defaultProvider: 'test:default-only-alias',
+      services: [{ id: 'test', name: 'Default temperature AI', endpoint, apiFormat: 'openai',
+        apiKey: 'test-key', enabled: true, models: [{ name: 'default-only-alias' }] }],
+    } } });
+    assert.equal(saved.statusCode, 200);
+    assert.equal(requests, 0, 'saving a service must not send an AI request');
+
+    const tested = await app.inject({ method: 'POST', url: '/api/test/ai', payload: {} });
+    assert.equal(tested.statusCode, 200, tested.body);
+    assert.equal(tested.json().data.content, content);
+    assert.equal(requests, 1);
+
+    const messages = [{ role: 'user', content: '测试默认采样参数' }];
+    const chat = await app.inject({ method: 'POST', url: '/api/ai/chat', payload: { messages } });
+    assert.equal(chat.statusCode, 200, chat.body);
+    assert.equal(chat.json().data, content);
+    assert.equal(requests, 2);
+
+    const stream = await app.inject({ method: 'POST', url: '/api/ai/chat', payload: { messages, stream: true } });
+    assert.equal(stream.statusCode, 200);
+    assert.deepEqual(stream.body.trim().split('\n').map(line => JSON.parse(line)), [{ chunk: content }, { done: true }]);
+    assert.equal(requests, 3);
+  } finally { await app.close(); }
+});

@@ -95,7 +95,7 @@ export class MonitorRunner {
   /** The workflow uses the same evidence, pagination, memory validation and per-user lock as the original listener. */
   async withWorkflowBatch<T>(workflow: Workflow, cookieId: string, preview: boolean,
     work: (batch: UserWorkflowBatch) => Promise<T>, commit: (cursor: string | null, postScan: Workflow['postScan']) => void = () => {}, report?: ReportAnalysisProgress,
-    scan?: (postIds: string[]) => void): Promise<T> {
+    scan?: (postIds: string[]) => void, shouldCommit: () => boolean = () => true): Promise<T> {
     const username = workflow.usernames[0];
     if (workflow.source !== 'user' || workflow.usernames.length !== 1 || !username) throw new Error('每条监听只能指定一个用户');
     return this.lock(username.toLowerCase(), async () => {
@@ -126,7 +126,7 @@ export class MonitorRunner {
           status: { ...status, analyzed: aiFilterEnabled ? result.decisions.length : 0, matched: result.decisions.filter(d => d.status === 'match').length,
             uncertain: result.decisions.filter(d => d.status === 'uncertain').length, pending: 0, phase: 'done', baselinePending: false } };
         const value = await work(batch);
-        if (!preview) this.completeWorkflowBatch(workflow.id, batch, commit);
+        if (!preview && shouldCommit()) this.completeWorkflowBatch(workflow.id, batch, commit);
         return value;
       } catch (error) {
         if (!preview) accounts.saveStatus(workflow.id, { ...status, error: error instanceof Error ? error.message : String(error), baselinePending: false });

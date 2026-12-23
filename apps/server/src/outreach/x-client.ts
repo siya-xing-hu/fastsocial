@@ -6,6 +6,8 @@ import type { AccountRequestAction, SocialPost, XProfileRelationship } from '@fa
 import type { XRequestQueue } from '../adapters/x/request-queue.ts';
 import { assertCurrentXCookie } from '../adapters/x/x-client.ts';
 import { parseNotificationsPage, parseRepliesPage, parseLikeState, parseOwnPosts, parseTimelineCursor } from '../adapters/x/interaction-parser.ts';
+import { XRequestError, XAuthenticationError, XAccountIdentityError, XRateLimitError, xAuthenticationErrorMessage,
+  xResponseErrorCodes, xRateLimitRetryAt } from '../adapters/x/errors.ts';
 
 // Reply/user operations use X's main.60bedca26c9a9faaa.js. HomeTimeline is a
 // POST read; seed from fa0311/twitter_api_safe_relay_skills requests.ndjson.
@@ -24,9 +26,11 @@ const object = (value: unknown): ObjectValue => value && typeof value === 'objec
 const validId = (value: unknown): value is string => typeof value === 'string' && /^[1-9]\d*$/.test(value);
 const bool = (value: unknown): boolean | null => typeof value === 'boolean' ? value : null;
 
-export class OutreachXError extends Error {
+export class OutreachXError extends XRequestError {
   readonly retryAfterSeconds: number;
-  constructor(message: string, retryAfterSeconds = 0) { super(message); this.retryAfterSeconds = retryAfterSeconds; }
+  constructor(message: string, retryAfterSeconds = 0, options?: ErrorOptions & { writeResultUncertain?: boolean }) {
+    super(message, options); this.retryAfterSeconds = retryAfterSeconds;
+  }
 }
 
 export function cookieActorId(cookie: string): string {
@@ -35,7 +39,7 @@ export function cookieActorId(cookie: string): string {
     const id = /^u=([1-9]\d*)$/.exec(value)?.[1];
     if (id) return id;
   } catch { /* Present a useful configuration error below. */ }
-  throw new Error('互关功能需要含 twid 的完整 X Cookie，以固定执行账号；请更新连接配置');
+  throw new XAccountIdentityError('互关功能需要含 twid 的完整 X Cookie，以固定执行账号；请更新连接配置');
 }
 
 function homeInstructions(payload: unknown): unknown[] {
@@ -114,8 +118,9 @@ export class OutreachXClient implements OutreachAdapter {
 
   private cookie(cookieId: string): string {
     const entry = this.settings.getX().cookies.find(entry => entry.id === cookieId);
-    if (!entry?.enabled || !entry.cookie?.trim() || entry.status === 'invalid') throw new Error('互关所选 Cookie 不可用，请检查连接配置');
-    if (!readCookie(entry.cookie, 'auth_token') || !readCookie(entry.cookie, 'ct0')) throw new Error('所选 X Cookie 缺少 auth_token 或 ct0');
+    if (!entry?.enabled) throw new XAccountIdentityError('互关所选 Cookie 不可用，请检查连接配置');
+    if (!entry.cookie?.trim() || entry.status === 'invalid') throw new XAuthenticationError('互关所选 Cookie 不可用，请检查连接配置');
+    if (!readCookie(entry.cookie, 'auth_token') || !readCookie(entry.cookie, 'ct0')) throw new XAuthenticationError('所选 X Cookie 缺少 auth_token 或 ct0');
     return entry.cookie;
   }
   identity(cookieId: string): OutreachIdentity { return { cookieId, actorId: cookieActorId(this.cookie(cookieId)) }; }
@@ -180,7 +185,7 @@ export class OutreachXClient implements OutreachAdapter {
     } catch (error) {
       // Even a local read-quota failure occurs AFTER the follow was sent. It is not a safely retryable unsent action.
       throw new OutreachXError(`关注请求已发送，但核对结果失败：${error instanceof Error ? error.message : '未知错误'}；未重复关注，请核对执行记录`,
-        error instanceof OutreachXError ? error.retryAfterSeconds : 0);
+        error instanceof OutreachXError ? error.retryAfterSeconds : 0, { cause: error, writeResultUncertain: true });
     }
   }
   async profile(identity: OutreachIdentity, username: string, expectedId?: string): Promise<XProfileRelationship> {
@@ -209,7 +214,10 @@ export class OutreachXClient implements OutreachAdapter {
       if (state.following) state = await this.followState(identity, userId, username);
       if (state.following) throw new Error('Profile 仍显示已关注');
       return state;
-    } catch (error) { throw new OutreachXError(`取消关注请求已发送，但核对失败：${error instanceof Error ? error.message : '未知错误'}；未重复发送`); }
+    } catch (error) {
+      throw new OutreachXError(`取消关注请求已发送，但核对失败：${error instanceof Error ? error.message : '未知错误'}；未重复发送`,
+        error instanceof OutreachXError ? error.retryAfterSeconds : 0, { cause: error, writeResultUncertain: true });
+    }
   }
   async reply(identity: OutreachIdentity, postId: string, text: string): Promise<string> {
     const payload = object(await this.graphql(identity, OUTREACH_OPERATIONS.reply, {
@@ -244,7 +252,7 @@ export class OutreachXClient implements OutreachAdapter {
   }
   private async request(identity: OutreachIdentity, url: string, action: AccountRequestAction, options: { method?: string; body?: string; contentType?: string; referer?: string } = {}): Promise<unknown> {
     const cookie = this.cookie(identity.cookieId);
-    if (cookieActorId(cookie) !== identity.actorId) throw new Error('Cookie 对应账号已改变，请重新保存互关配置');
+    if (cookieActorId(cookie) !== identity.actorId) throw new XAccountIdentityError('Cookie 对应账号已改变，请重新保存互关配置');
     const kind = ['follow', 'unfollow', 'reply', 'like'].includes(action) ? 'write' : 'read';
     return this.requests.request(kind, async () => {
       const response = await this.fetchImpl(url, {
@@ -257,13 +265,19 @@ export class OutreachXClient implements OutreachAdapter {
           ...(options.contentType ? { 'content-type': options.contentType } : {}),
         },
       });
-      const retryHeader = response.headers.get('retry-after');
-      const retryAfter = retryHeader ? (/^\d+$/.test(retryHeader) ? Number(retryHeader) : Math.max(0, (Date.parse(retryHeader) - Date.now()) / 1000)) : 0;
-      const cooldown = Math.max(Number.isFinite(retryAfter) ? retryAfter : 0, response.status === 429 ? 3600 : 0);
+      const retryAt = xRateLimitRetryAt(response.headers);
+      const cooldown = Math.max(retryAt === null ? 0 : Math.ceil(Math.max(0, retryAt - Date.now()) / 1000), response.status === 429 ? 3600 : 0);
+      if (response.status === 429) {
+        throw new OutreachXError('X 请求已限流（429）', cooldown,
+          { cause: new XRateLimitError(retryAt) });
+      }
+      if (response.status === 401) {
+        this.settings.updateXCookieStatus(identity.cookieId, cookie, 'invalid', '互关请求认证失败');
+        throw new OutreachXError('X Cookie 认证失败，已暂停', cooldown, { cause: new XAuthenticationError('X 接口拒绝了该 Cookie（401）') });
+      }
       const body = await response.text();
       let payload: unknown;
       try { payload = JSON.parse(body); } catch {
-        if (response.status === 401) this.settings.updateXCookieStatus(identity.cookieId, cookie, 'invalid', '互关请求认证失败');
         if (response.status === 403) {
           const operation = action === 'profile' ? '关注关系查询' : action === 'home' ? '首页读取' : action === 'reply' ? '回复请求'
             : action === 'notifications' ? '通知读取' : action === 'like' ? '点赞请求' : action === 'posts' ? '帖子读取' : '关注请求';
@@ -272,13 +286,18 @@ export class OutreachXClient implements OutreachAdapter {
             ? `X 的 Cloudflare 防护拒绝了${operation}（HTTP 403），未返回接口结果；请在浏览器检查 X 访问状态`
             : `X 拒绝了${operation}（HTTP 403），返回了非 JSON 页面；请在浏览器检查 X 访问状态`, cooldown);
         }
-        throw new OutreachXError(`X 返回无效数据（${response.status}），已暂停`, cooldown);
+        throw new OutreachXError(`X 返回无效数据（${response.status}）`, cooldown);
       }
       const errors = object(payload).errors;
-      const codes = Array.isArray(errors) ? errors.map(error => Number(object(error).code)) : [];
-      if (response.status === 401 || codes.some(code => [32, 89, 99, 215, 353].includes(code))) {
+      const codes = xResponseErrorCodes(payload);
+      const authenticationMessage = xAuthenticationErrorMessage(payload);
+      if (authenticationMessage) {
         this.settings.updateXCookieStatus(identity.cookieId, cookie, 'invalid', '互关请求认证失败');
-        throw new OutreachXError('X Cookie 认证失败，已暂停');
+        throw new OutreachXError('X Cookie 认证失败，已暂停', cooldown, { cause: new XAuthenticationError(authenticationMessage) });
+      }
+      if (codes.includes(88)) {
+        throw new OutreachXError(`X 请求已限流（HTTP ${response.status}，代码 88）`, cooldown,
+          { cause: new XRateLimitError(retryAt) });
       }
       // X may return HTTP 200 with an application-level refusal. This is neither
       // a successful write nor evidence of an invalid Cookie or request parameter.
@@ -288,7 +307,7 @@ export class OutreachXClient implements OutreachAdapter {
         throw new OutreachXError(`X 拒绝了${operation}（代码 226，HTTP ${response.status}）：被判定为可能的自动化或垃圾内容；请在 X 检查账号状态，勿连续重试`, cooldown);
       }
       if (!response.ok || (Array.isArray(errors) && errors.length > 0)) {
-        throw new OutreachXError(`X 请求失败（${response.status}${codes.length ? `，代码 ${codes.join(',')}` : ''}），已暂停；请核对账号或请求参数`, cooldown);
+        throw new OutreachXError(`X 请求失败（${response.status}${codes.length ? `，代码 ${codes.join(',')}` : ''}）；请核对账号或请求参数`, cooldown);
       }
       return payload;
     }, () => {

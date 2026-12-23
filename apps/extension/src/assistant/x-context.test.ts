@@ -4,14 +4,19 @@ import { Window, type HTMLElement as TestElement } from 'happy-dom';
 import type { AssistantContext } from '@fast-social/contracts';
 import { installAssistantContext } from './x-context.ts';
 
-function fixture(t: TestContext) {
-  const window = new Window({ url: 'https://x.com/home' });
-  window.document.body.innerHTML = '<a data-testid="AppTabBar_Profile_Link" href="/me">Me</a><main></main>';
+function fixture(t: TestContext, initial?: { path: string; html: string }) {
+  const window = new Window({ url: 'https://x.com' + (initial?.path ?? '/home') });
+  window.document.body.innerHTML = `<a data-testid="AppTabBar_Profile_Link" href="/me">Me</a><main>${initial?.html ?? ''}</main>`;
   window.document.cookie = 'twid=u%3D10';
   // happy-dom has no layout engine; retain actual DOM traversal/events and simulate visible boxes.
   window.HTMLElement.prototype.getClientRects = function (this: TestElement) { return this.hidden ? [] : [{}]; } as any;
   let listener: any;
-  const globals = { window, document: window.document, location: window.location, getComputedStyle: window.getComputedStyle.bind(window), chrome: { runtime: { id: 'test', onMessage: { addListener(fn: any) { listener = fn; } } } } };
+  const globals = {
+    window, document: window.document, location: window.location, getComputedStyle: window.getComputedStyle.bind(window),
+    HTMLElement: window.HTMLElement, HTMLTextAreaElement: window.HTMLTextAreaElement,
+    Event: window.Event, InputEvent: window.InputEvent,
+    chrome: { runtime: { id: 'test', onMessage: { addListener(fn: any) { listener = fn; } } } },
+  };
   const originals = Object.fromEntries(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
   for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { value, configurable: true, writable: true });
   t.after(() => { for (const [key, descriptor] of Object.entries(originals)) { if (descriptor) Object.defineProperty(globalThis, key, descriptor); else Reflect.deleteProperty(globalThis, key); } window.happyDOM.abort(); });
@@ -19,6 +24,10 @@ function fixture(t: TestContext) {
   return {
     window, doc: window.document,
     capture(): AssistantContext { let result: any; listener({ type: 'assistant-context' }, { id: 'test' }, (value: any) => { result = value; }); return result.context; },
+    fill(context: AssistantContext, text: string) {
+      return new Promise<{ ok: boolean; error?: string; composer?: AssistantContext['composer'] }>(respond =>
+        listener({ type: 'assistant-fill', skill: 'reply', context, text }, { id: 'test' }, respond));
+    },
     render(html: string) { window.document.querySelector('main')!.innerHTML = html; },
   };
 }
@@ -26,6 +35,15 @@ const post = (id = '123', tag = 'article', href = `/author/status/${id}`, timest
 const compact = (text = 'First paragraph.\n\nSecond paragraph.') => `<div><div data-testid="User-Name"><a href="/author">Author @author</a><span>20h</span></div><div data-testid="tweetText">${text}</div></div>`;
 const editor = (label = '回复') => `<section><div data-testid="tweetTextarea_0" contenteditable="true"></div><button data-testid="tweetButton">${label}</button></section>`;
 const modal = (original: string, label = '回复') => `<div role="dialog">${original}${editor(label)}</div>`;
+const modernPost = (author: string, id: string, text: string | null, embedded = '') =>
+  `<article role="none"><a id="post-${id}-time" href="/${author}/status/${id}">20h</a>
+  ${text === null ? '' : `<div lang="en" dir="auto">${text}</div>`}${embedded}
+  <span data-engagement-action="reply"><button type="button" aria-label="Reply"><span>2</span></button></span></article>`;
+const replyTextarea = '<textarea aria-multiline="true" aria-label="Post your reply"></textarea>';
+const modernReplyButton = '<button type="button" data-slot="xds-button">Reply</button>';
+const modernModal = (author: string, text: string) =>
+  `<div role="dialog" data-composer="v1"><form><div><span dir="ltr">@${author}</span>
+  <div lang="en" dir="auto">${text}</div></div>${replyTextarea}${modernReplyButton}</form></div>`;
 
 test('captures homepage posts whose author and timestamp anchors have the link role', t => {
   const f = fixture(t); f.render(post() + post('456'));
@@ -125,4 +143,140 @@ test('reply intent cannot cross account changes or unrelated navigation', t => {
 test('a new post composer is not turned into a reply by a feed post or quoted card', t => {
   const f = fixture(t); f.render(post() + modal(post('456'), 'Post'));
   assert.equal(f.capture().composer?.scene, 'post'); assert.equal(f.capture().composer?.targetId, null);
+});
+
+test('the live reply dialog recovers a bare feed post after navigation and fills the textarea as a draft', async t => {
+  const f = fixture(t), original = 'Alice’s original post.';
+  const quote = `<div role="link" data-href="/quoted/status/900" data-slot="embedded-tweet-frame">
+    ${modernPost('quoted', '900', 'Quoted post text.')}</div>`;
+  f.render(modernPost('alice', '100', original, quote));
+  const feed = f.capture();
+  assert.deepEqual(feed.posts, [{ id: '100', author: '@alice', text: original, url: 'https://x.com/alice/status/100' }]);
+
+  f.doc.querySelector<TestElement>('main > article > [data-engagement-action="reply"] button span')!.click();
+  f.window.history.pushState({}, '', '/compose/post');
+  f.render(modernPost('bob', '200', 'Unrelated loaded post.') + modernModal('alice', original));
+  const context = f.capture();
+  assert.equal(context.composer?.scene, 'reply');
+  assert.equal(context.composer?.targetId, '100');
+  assert.deepEqual(context.target, feed.posts[0]);
+  const textarea = f.doc.querySelector('textarea')!;
+  const replyButton = f.doc.querySelector<TestElement>('form button')!;
+  const inputValues: string[] = [], submitted: string[] = [];
+  textarea.addEventListener('input', () => inputValues.push(textarea.value));
+  replyButton.addEventListener('click', () => submitted.push(textarea.value));
+  const draft = 'A simulated reply draft.';
+  const result = await f.fill(context, draft);
+  assert.equal(result.ok, true, result.error);
+  assert.equal(result.composer?.text, draft);
+  assert.equal(textarea.value, draft);
+  assert.deepEqual(inputValues, [draft]);
+  assert.deepEqual(submitted, []);
+  replyButton.click();
+  assert.deepEqual(submitted, [draft]);
+});
+
+test('a bodyless modern original keeps its own identity and cannot inherit legacy quote text', t => {
+  const f = fixture(t);
+  const quote = `<div role="link" data-href="/quoted/status/900" data-slot="embedded-tweet-frame">
+    ${post('900', 'div', '/quoted/status/900')}</div>`;
+  f.render(modernPost('alice', '100', null, quote));
+  assert.deepEqual(f.capture().posts, [{ id: '100', author: '@alice', text: '', url: 'https://x.com/alice/status/100' }]);
+  f.doc.querySelector<TestElement>('[data-slot="embedded-tweet-frame"] [data-testid="reply"]')!.click();
+  assert.equal(f.capture().target, null);
+});
+
+test('an ID-less live reply dialog already open before install requires a unique author and body match', t => {
+  const text = 'Same body.';
+  const f = fixture(t, {
+    path: '/compose/post',
+    html: modernPost('alice', '100', text) + modernPost('bob', '200', text) + modernModal('alice', text),
+  });
+  const initial = f.capture();
+  assert.equal(initial.composer?.scene, 'reply');
+  assert.equal(initial.composer?.targetId, '100');
+  assert.equal(initial.target?.id, '100');
+  f.doc.querySelector('main')!.insertAdjacentHTML('afterbegin', modernPost('alice', '300', text));
+  const ambiguous = f.capture();
+  assert.equal(ambiguous.composer?.id, initial.composer?.id);
+  assert.equal(ambiguous.composer?.targetId, null);
+  assert.equal(ambiguous.target, null);
+});
+
+test('a user edit to the native textarea is captured and prevents overwriting that draft', async t => {
+  const text = 'Original post.';
+  const f = fixture(t, {
+    path: '/compose/post',
+    html: modernPost('alice', '100', text) + modernModal('alice', text),
+  });
+  const beforeEdit = f.capture();
+  const textarea = f.doc.querySelector('textarea')!;
+  textarea.value = 'User typed this draft.';
+  textarea.dispatchEvent(new f.window.InputEvent('input', { bubbles: true }));
+  assert.equal(f.capture().composer?.text, textarea.value);
+  const result = await f.fill(beforeEdit, 'A simulated replacement draft.');
+  assert.equal(result.ok, false);
+  assert.match(result.error ?? '', /草稿已被修改/);
+  assert.equal(textarea.value, 'User typed this draft.');
+});
+
+test('a textarea replacement during fill cannot pass asynchronous draft confirmation', async t => {
+  const text = 'Original post.';
+  const f = fixture(t, {
+    path: '/compose/post',
+    html: modernPost('alice', '100', text) + modernModal('alice', text),
+  });
+  const beforeFill = f.capture();
+  const textarea = f.doc.querySelector('textarea')!;
+  const draft = 'A simulated reply draft.';
+  textarea.addEventListener('input', () => queueMicrotask(() => {
+    const replacement = textarea.cloneNode(false) as typeof textarea;
+    replacement.value = textarea.value;
+    textarea.replaceWith(replacement);
+  }), { once: true });
+  const result = await f.fill(beforeFill, draft);
+  assert.equal(textarea.isConnected, false);
+  assert.equal(f.doc.querySelector('textarea')!.value, draft);
+  assert.equal(f.capture().composer?.targetId, '100');
+  assert.equal(result.ok, false);
+  assert.match(result.error ?? '', /未能确认草稿/);
+});
+
+for (const [author, text] of [['mallory', 'Original text.'], ['alice', 'Different text.']]) {
+  test(`an ID-less live reply preview with a mismatched ${author === 'alice' ? 'body' : 'author'} cannot use stale intent`, async t => {
+    const f = fixture(t), original = 'Original text.';
+    f.render(modernPost('alice', '100', original));
+    f.doc.querySelector<TestElement>('[data-engagement-action="reply"] button')!.click();
+    f.window.history.pushState({}, '', '/compose/post');
+    f.render(modernPost('bob', '200', 'Unrelated loaded post.') + modernModal('alice', original));
+    const context = f.capture();
+    assert.equal(context.target?.id, '100');
+    // Keep the dialog and textarea in place while the visible reply preview changes.
+    const dialog = f.doc.querySelector('[role="dialog"]')!;
+    dialog.querySelector('span[dir="ltr"]')!.textContent = '@' + author;
+    dialog.querySelector('div[lang]')!.textContent = text;
+    const stale = f.capture();
+    assert.equal(stale.composer?.scene, 'reply');
+    assert.equal(stale.composer?.targetId, null);
+    assert.equal(stale.target, null);
+    const result = await f.fill(context, 'A stale simulated draft.');
+    assert.equal(result.ok, false);
+    assert.match(result.error ?? '', /回复对象/);
+    assert.equal(f.doc.querySelector('textarea')!.value, '');
+  });
+}
+
+test('the live inline reply textarea targets the active permalink of its bare detail article', t => {
+  const f = fixture(t);
+  f.window.history.pushState({}, '', '/alice/status/100');
+  f.render(`<article>
+    <a href="/alice/status/100" aria-current="page" data-status="active">20h</a>
+    <div lang="en" dir="auto">Alice’s detail post.</div>
+    <form><div data-composer="v1">${replyTextarea}</div>${modernReplyButton}</form>
+  </article>` + modernPost('bob', '200', 'Another loaded post.'));
+  const context = f.capture();
+  assert.equal(context.composer?.scene, 'reply');
+  assert.equal(context.composer?.targetId, '100');
+  assert.equal(context.target?.text, 'Alice’s detail post.');
+  assert.equal(context.target?.id, '100');
 });

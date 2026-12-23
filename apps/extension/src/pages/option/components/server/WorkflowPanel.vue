@@ -40,7 +40,7 @@
                   </div>
                   <div v-if="runs[w.id]" class="text-xs mt-1 max-w-xs whitespace-pre-line" role="status"
                     :class="runs[w.id].status === 'failed' ? 'text-red-600' : runs[w.id].status === 'running' ? 'text-blue-600' : 'text-slate-500'">
-                    {{ runMessage(runs[w.id]) }}
+                    {{ runMessage(runs[w.id], w.enabled) }}
                   </div>
                   <div
                     v-if="w.lastError && !runs[w.id]"
@@ -73,7 +73,9 @@
                 </td>
                 <td>
                   <div class="toolbar justify-end">
-                    <ActionButton :action="needsRetry(w) ? 'retry' : 'run'" :label="`${needsRetry(w) ? '恢复本轮任务' : '立刻执行一次'} ${w.name}`" :disabled="busy || !w.actions.length || runs[w.id]?.status === 'running'" @click="needsRetry(w) ? retry(w) : runOnce(w)" :loading="runs[w.id]?.status === 'running'" />
+                    <ActionButton :action="needsRetry(w) ? 'retry' : 'run'" :label="manualRunLabel(w)"
+                      :disabled="busy || !w.actions.length || manualRunUnavailable(w.id)"
+                      @click="needsRetry(w) ? retry(w) : runOnce(w)" :loading="runs[w.id]?.status === 'running'" />
                     <ActionButton v-if="w.source === 'user'" action="profile" :label="`查看 @${w.usernames[0]} 的画像`" :disabled="busy" @click="openProfile(w)" />
                     <ActionButton action="edit" :label="`编辑 ${w.name}`" :disabled="busy" @click="edit(w)" /><ActionButton action="details" :label="`查看 ${w.name} 的执行记录`" :disabled="busy" @click="inspect(w)" />
                   </div>
@@ -344,10 +346,10 @@ async function pollRuns() {
   }
 }
 async function runOnce(w: Workflow) {
-  if (busy.value) return;
+  if (busy.value || manualRunUnavailable(w.id)) return;
   const key = operationKey(w);
   if (!await confirmOperation({title: '确认立即执行', message: workflowEffect(w)})) return;
-  if (busy.value || disposed || runs.value[w.id]?.status === 'running') return;
+  if (busy.value || disposed || manualRunUnavailable(w.id)) return;
   if (!currentOperation(w.id, key)) return;
   await perform(async () => {
     const run = await requestLocalService<WorkflowRun>(`/api/workflows/${w.id}/run`, { method: "POST" });
@@ -357,10 +359,20 @@ async function runOnce(w: Workflow) {
   });
 }
 function needsRetry(w: Workflow) {
+  if (runs.value[w.id]?.status === 'deferred') return false;
   return !!w.lastError || ['failed', 'cancelled'].includes(runs.value[w.id]?.status ?? '');
 }
+function manualRunUnavailable(id: string) {
+  const status = runs.value[id]?.status;
+  return status === 'running' || status === 'deferred';
+}
+function manualRunLabel(w: Workflow) {
+  if (runs.value[w.id]?.status === 'deferred')
+    return `${w.enabled ? '等待定时继续' : '启用后按计划继续'} ${w.name}`;
+  return `${needsRetry(w) ? '恢复本轮任务' : '立刻执行一次'} ${w.name}`;
+}
 async function retry(w: Workflow) {
-  if (busy.value || runs.value[w.id]?.status === 'running') return;
+  if (busy.value || manualRunUnavailable(w.id)) return;
   busy.value = true;
   try {
     const plan = await requestLocalService<WorkflowRetryPlan>(`/api/workflows/${w.id}/retry`);
@@ -377,7 +389,7 @@ async function retry(w: Workflow) {
       uncertain.length ? `以下操作结果不确定：\n${uncertain.join('\n')}\n请先在 X 或通知端核对未发送。确认后将重新发送这些未确认动作；如果已经发送，请取消。` : '',
       plan.restoreEnabled ? '全部重试成功后恢复启用，继续按原间隔运行。' : '成功后清除失败状态，保持当前启用设置。',
     ].filter(Boolean).join('\n\n') })) return;
-    if (disposed || runs.value[w.id]?.status === 'running') return;
+    if (disposed || manualRunUnavailable(w.id)) return;
     const run = await requestLocalService<WorkflowRun>(`/api/workflows/${w.id}/retry`, { method: 'POST', body: {
       runId: plan.run?.id, revision: plan.revision, configuration: plan.configuration, recordIds: plan.records.map(r => r.id), confirmUncertain: uncertain.length > 0, restoreEnabled: plan.restoreEnabled,
     } });

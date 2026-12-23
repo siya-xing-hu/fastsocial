@@ -93,15 +93,26 @@ test('waiting for X posting permissions does not exhaust the AI generation timeo
 
 test("sidebar auto-routing and AI tests recover from truncated provider responses", async () => {
   let classificationCalls = 0, testCalls = 0;
-  const app = createApp({ xRequestQueue: new XRequestQueue({ intervalMs: 0 }), fetchImpl: async (_url, init) => {
+  const app = createApp({ xRequestQueue: new XRequestQueue({ intervalMs: 0 }), fetchImpl: async (url, init) => {
+    assert.equal(String(url), 'https://fixture.invalid/chat');
     const body = JSON.parse(String(init?.body));
+    if ('max_tokens' in body) {
+      return Response.json({ error: {
+        message: "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.",
+        type: 'invalid_request_error', param: 'max_tokens', code: 'unsupported_parameter',
+      } }, { status: 400 });
+    }
     const classification = body.messages[0].content.includes('将用户意图分类');
     const connectionTest = body.messages[0].content === '只回复 OK';
     if (classification) {
       classificationCalls++;
-      assert.equal(body.max_tokens, classificationCalls === 1 ? 4096 : 8192);
+      assert.equal(body.max_completion_tokens, classificationCalls === 1 ? 4096 : 8192);
     }
-    if (connectionTest) testCalls++;
+    if (connectionTest) {
+      testCalls++;
+      if (testCalls === 1) assert.equal('max_completion_tokens' in body, false);
+      else assert.equal(body.max_completion_tokens, 8192);
+    }
     assert.equal(body.stream, true);
     const truncated = (classification && classificationCalls === 1) || (connectionTest && testCalls === 1);
     const content = truncated ? 'partial' : classification ? 'reply' : connectionTest ? 'OK' : 'A complete reply.';

@@ -1,6 +1,7 @@
 import type { SocialPost } from '@fast-social/contracts';
 import type { OutreachAdapter, OutreachIdentity } from '../outreach/types.ts';
-import { AccountRequestLimitError } from '../configuration/request-limits.ts';
+import { getXAccountFailure, XAccountIdentityError } from '../adapters/x/errors.ts';
+import { XRequestQueueClosedError } from '../adapters/x/request-queue.ts';
 import type { WorkflowRepository } from './repository.ts';
 
 /** Shared by all workflows. Durable claims survive a crash between X and record updates. */
@@ -15,10 +16,10 @@ export class WorkflowLikes {
     const previous = this.locks.get(key) ?? Promise.resolve();
     const work = previous.catch(() => {}).then(async () => {
       ensureCurrent();
-      if (this.x.identity(identity.cookieId).actorId !== identity.actorId) throw new Error('执行账号的 X 身份已变化');
+      if (this.x.identity(identity.cookieId).actorId !== identity.actorId) throw new XAccountIdentityError('执行账号的 X 身份已变化');
       const state = this.repo.likeState(identity.actorId, post.id);
       if (state === 'done') return { skipped: true, message: '本账号已完成点赞，跳过重复动作' };
-      if (state && !retry) throw new Error('此帖有结果待核对的点赞，请手动恢复任务后核对，未重复发送');
+      if (state && !retry) return { skipped: true, message: '此帖有结果待核对的点赞，未重复发送' };
       if (!this.x.like || !this.x.likeState) throw new Error('点赞服务不可用');
       // A positive snapshot suffices for a new action. Negative or uncertain state needs a fresh read.
       const liked = !state && post.liked === true ? true : await this.x.likeState(identity, post.id);
@@ -33,7 +34,9 @@ export class WorkflowLikes {
         this.repo.saveLikeState(identity.actorId, post.id, 'done');
         return { skipped: false, message: '已点赞' };
       } catch (error) {
-        this.repo.saveLikeState(identity.actorId, post.id, error instanceof AccountRequestLimitError ? null : 'uncertain');
+        const accountFailure = getXAccountFailure(error);
+        const blocked = error instanceof XRequestQueueClosedError || (accountFailure && !accountFailure.writeResultUncertain);
+        this.repo.saveLikeState(identity.actorId, post.id, blocked ? null : 'uncertain');
         throw error;
       }
     });

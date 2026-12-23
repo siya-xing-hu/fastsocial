@@ -14,6 +14,7 @@ import { WorkflowService } from './service.ts';
 import { registerWorkflowRoutes, validateWorkflow } from './routes.ts';
 import { XAdapter } from '../adapters/x/x-adapter.ts';
 import type { XClient } from '../adapters/x/x-client.ts';
+import { XAuthenticationError } from '../adapters/x/errors.ts';
 import { generateWorkflowReply } from './reply.ts';
 import type { AIGateway } from '../ai/ai-gateway.ts';
 import { OpenAICompatibleClient } from '../ai/openai-compatible-client.ts';
@@ -38,7 +39,7 @@ function harness(matcher?: BatchMatcher) {
   const w = repo.save({ name: 'Target listener', source: 'user', usernames: ['target'], accountId: actor.id, condition: 'all new', intervalMinutes: 5, enabled: true, actions: [{ type: 'notify', content: '' }] });
   const pages: Array<{ cursor?: string; surface?: string }> = [];
   let pageOverride: ((cursor?: string, surface?: string) => TimelinePage) | undefined;
-  const state = { posts: [post('1'), post('2')], fail: false, fetchFail: false, notifyFailure: '', profileReads: 0, bio: 'AI developer', beforeResult: (() => {}) as () => void | Promise<void> };
+  const state = { posts: [post('1'), post('2')], fail: false, fetchFail: false, profileReads: 0, bio: 'AI developer', beforeResult: (() => {}) as () => void | Promise<void> };
   const calls: BatchInput[] = [], cookies: (string | undefined)[] = [], sent: string[] = [], replyProfiles: string[] = [];
   const runner = new MonitorRunner({ accounts, monitors: new MonitorRepository(db), telegram: {} as TelegramNotifier,
     social: {
@@ -66,7 +67,7 @@ function harness(matcher?: BatchMatcher) {
     timeline: async () => { throw new Error('Must use profile-aware batches'); }, userId: async () => 'target-id',
     evaluateBatch: async () => { throw new Error('Must use profile-aware batches'); }, generate: async () => '',
     generateReply: async (_id, _post, _action, profile) => { replyProfiles.push(profile?.memory.recent?.text ?? 'missing'); return 'Reply'; },
-    notify: async (_text, p) => { if (p.id === state.notifyFailure) throw new Error('mock notification failure'); sent.push(p.id); },
+    notify: async (_text, p) => { sent.push(p.id); },
   };
   const service = new WorkflowService(serviceDeps);
   return { db, repo, accounts, settings, actor, w, serviceDeps, state, calls, cookies, sent, runner, service, replyProfiles, pages, overridePages: (read: typeof pageOverride) => { pageOverride = read; } };
@@ -94,28 +95,39 @@ test('single-user runs never generate portraits and replies use only the manuall
 
 test('single-user retry resumes saved decisions without refetching, while the next new round reads latest content', async () => {
   const h = harness(); let service = h.service;
+  h.repo.save({ ...h.w, actions: [{ type: 'reply', mode: 'text', text: 'Mock reply' }] }, h.w.id);
+  const sendReply = h.serviceDeps.x.reply;
+  h.serviceDeps.x.reply = async (identity, postId, text) => {
+    const cookie = h.settings.configuration.cookies().find(account => account.id === identity.cookieId)?.cookie;
+    if (postId === '2' && cookie?.startsWith('auth_token=a;')) throw new XAuthenticationError('模拟 X Cookie 失效');
+    return sendReply(identity, postId, text);
+  };
   try {
-    h.state.posts.push(post('3')); h.state.notifyFailure = '2';
+    h.state.posts.push(post('3'));
     await service.run(h.w.id);
     const original = service.runs()[0]!;
+    assert.equal(original.status, 'failed');
+    assert.equal(h.repo.get(h.w.id)?.enabled, false);
     assert.deepEqual([original.scanned, original.aiMatched, original.completed], [3, 3, 1]);
-    assert.deepEqual(h.sent, ['1']); assert.equal(h.repo.get(h.w.id)?.lastSeenPostId, null);
-    assert.deepEqual(h.repo.pending(h.w.id).map(r => r.post.id), ['3']);
+    assert.deepEqual(h.sent, ['reply:1']); assert.equal(h.repo.get(h.w.id)?.lastSeenPostId, null);
+    assert.deepEqual(h.repo.pending(h.w.id).map(r => r.post.id), ['2', '3']);
     const pages = h.pages.length, ai = h.calls.length;
-    h.state.posts.push(post('4')); h.state.notifyFailure = '';
+    h.state.posts.push(post('4'));
+    h.settings.configuration.saveAccount({ name: h.actor.name, username: h.actor.username, cookie: 'auth_token=updated; ct0=b; twid=u%3D1' }, h.actor.id);
     await service.stop(); service = new WorkflowService(h.serviceDeps);
     const plan = service.retryPlan(h.w.id);
     service.retryOnce(h.w.id, { configuration: plan.configuration, runId: plan.run?.id, revision: plan.revision,
-      recordIds: plan.records.map(r => r.id), restoreEnabled: plan.restoreEnabled, confirmUncertain: true });
+      recordIds: plan.records.map(r => r.id), restoreEnabled: plan.restoreEnabled, confirmUncertain: false });
     await service.run(h.w.id);
-    assert.deepEqual(h.sent, ['1', '2', '3']);
+    assert.deepEqual(h.sent, ['reply:1', 'reply:2', 'reply:3']);
     assert.deepEqual([h.pages.length, h.calls.length], [pages, ai]);
     assert.equal(h.repo.get(h.w.id)?.lastSeenPostId, null);
     assert.equal(h.accounts.status(h.w.id)?.phase, 'done'); assert.equal(h.accounts.status(h.w.id)?.error, null);
     assert.deepEqual([service.runs()[0]?.id, service.runs()[0]?.scanned, service.runs()[0]?.aiMatched, service.runs()[0]?.completed], [original.id, 3, 3, 3]);
     assert.equal(h.accounts.profile('target-id'), null);
     await service.run(h.w.id);
-    assert.deepEqual(h.sent, ['1', '2', '3', '4']);
+    assert.deepEqual(h.sent, ['reply:1', 'reply:2', 'reply:3', 'reply:4']);
+    assert.deepEqual([h.pages.length, h.calls.length], [pages + 1, ai + 1]);
     assert.equal(h.repo.get(h.w.id)?.lastSeenPostId, null);
   } finally { await service.stop(); h.db.close(); }
 });

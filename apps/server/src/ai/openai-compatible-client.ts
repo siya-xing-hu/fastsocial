@@ -117,9 +117,9 @@ function openAIRequestBody(input: CompletionInput, stream: boolean): Record<stri
   return {
     model: input.model.name,
     messages: input.messages,
-    ...(input.maxOutputTokens ? { max_tokens: input.maxOutputTokens } : {}),
-    // The configured Kimi 2.6 endpoint rejects any temperature other than 1.
-    temperature: input.model.name.toLowerCase() === "kimi-2.6" ? 1 : 0.2,
+    ...(input.maxOutputTokens ? { max_completion_tokens: input.maxOutputTokens } : {}),
+    // Use the default accepted by models that reject custom sampling temperatures.
+    temperature: 1,
     stream,
     ...(input.model.thinking ? { thinking: input.model.thinking } : {}),
   };
@@ -134,7 +134,7 @@ function anthropicRequestBody(input: CompletionInput, stream: boolean): Record<s
     model: input.model.name,
     messages: input.messages.filter((message) => message.role !== "system"),
     max_tokens: input.maxOutputTokens ?? 1024,
-    temperature: 0.2,
+    temperature: 1,
     stream,
     ...(system ? { system } : {}),
   };

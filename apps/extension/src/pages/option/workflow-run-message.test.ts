@@ -25,6 +25,10 @@ test('fetching, learning and deferred work retain the same compact counter forma
   assert.equal(workflowRunMessage({ ...run, scanned: 20, checked: 20, phase: 'learn', status: 'done' }),
     '执行完成：一共扫描了 20 条，AI 命中了 0 条，处理完成了 0 条，已跳过 0 条');
   assert.ok(workflowRunMessage({ ...run, batch: { index: 0, total: 1, checked: 1, matched: 1, completed: 0 } }).startsWith('执行中：第 1 批'));
+  const deferred: WorkflowRun = { ...run, status: 'deferred', phase: 'actions', scanned: 12, aiMatched: 8, checked: 8, matched: 5, completed: 5 };
+  const counts = '一共扫描了 12 条，AI 命中了 8 条，处理完成了 5 条，已跳过 0 条';
+  assert.equal(workflowRunMessage(deferred), `本次已新关注 5 个，下次定时继续\n${counts}`);
+  assert.equal(workflowRunMessage(deferred, false), `本次已新关注 5 个，启用后按计划继续\n${counts}`);
 });
 
 test('direct runs and retry summaries describe the queued candidate count without reporting AI matches', () => {

@@ -9,6 +9,7 @@ import { FollowingService } from './service.ts';
 import { registerFollowingRoutes } from './routes.ts';
 import type { OutreachIdentity } from '../outreach/types.ts';
 import { AccountRequestLimitError } from '../configuration/request-limits.ts';
+import { ValidationError } from '../http/validation.ts';
 import type { SocialAccount } from '@fast-social/contracts';
 import { FOLLOWING_SYNC_INTERVAL_MS, type FollowingPageReader } from './sync.ts';
 
@@ -805,4 +806,129 @@ test('a portrait already generating cannot recreate a deleted record', async () 
     assert.equal(f.repo.get('1', row.id), undefined);
     assert.deepEqual(service.list(f.a.id), []);
   } finally { release(); await service.stop(); await f.service.stop(); f.db.close(); }
+});
+
+
+test('from-start sync replaces partial pages atomically and preserves published data and actor settings', async () => {
+  const f = fixture();
+  let now = Date.parse('2026-12-03T00:00:00Z'), phase: 'old' | 'fresh' = 'old';
+  const reads: Array<{ phase: string; cursor: string | undefined }> = [];
+  const target = syncUser('9', 'target'), optedOut = syncUser('8'), deleted = syncUser('7');
+  const published = f.repo.save({ ...f.repo.create('1', target, 'manual'), status: 'following', summaryStatus: 'done', summary: '保留画像' });
+  f.repo.save({ ...f.repo.create('1', optedOut, 'manual'), status: 'not_following', automationOptOut: true });
+  f.repo.deleteRecord(f.repo.save({ ...f.repo.create('1', deleted, 'manual'), status: 'following' }));
+  const other = f.repo.save({ ...f.repo.create('2', target, 'manual'), status: 'following', summary: '另一账号画像' });
+  const service = createSyncService(f, async (_, actorId, cursor) => {
+    assert.equal(actorId, '1');
+    reads.push({ phase, cursor });
+    const page = cursor ? Number(cursor.split('-').at(-1)) : 1;
+    return { users: phase === 'old' ? [syncUser(String(100 + page))] : [target, optedOut, deleted, syncUser(String(200 + page))],
+      nextCursor: phase === 'fresh' && page === 6 ? null : `${phase}-${page + 1}` };
+  }, () => now);
+  const key = 'following_sync_v1:1';
+  try {
+    service.configureSync(f.a.id, true);
+    service.syncNow(f.a.id);
+    assert.equal((await waitForSync(service, f.a.id)).status, 'partial');
+    const old = f.repo.readSetting<{ scan: { id: string }; lastCompletedAt: string | null }>(key)!;
+    old.lastCompletedAt = '2026-12-02T00:00:00.000Z';
+    f.repo.writeSetting(key, old);
+    const before = service.list(f.a.id);
+    assert.equal(f.repo.followingPageCount(old.scan.id), 5);
+    now += 60_000; phase = 'fresh';
+    const started = service.syncNow(f.a.id, true);
+    assert.equal(started.enabled, true); assert.equal(started.lastCompletedAt, old.lastCompletedAt);
+    assert.deepEqual(started.progress, { complete: false, followingPages: 0 });
+    assert.equal(f.repo.followingPageCount(old.scan.id), 0);
+    assert.notEqual(f.repo.readSetting<{ scan: { id: string } }>(key)!.scan.id, old.scan.id);
+    assert.deepEqual(service.list(f.a.id), before);
+    const partial = await waitForSync(service, f.a.id);
+    assert.equal(partial.pages, 5); assert.equal(partial.status, 'partial');
+    assert.deepEqual(partial.progress, { complete: false, followingPages: 5 });
+    assert.equal(partial.lastCompletedAt, old.lastCompletedAt);
+    assert.deepEqual(reads.filter(row => row.phase === 'fresh').map(row => row.cursor), [undefined, 'fresh-2', 'fresh-3', 'fresh-4', 'fresh-5']);
+    assert.deepEqual(service.list(f.a.id), before);
+    service.syncNow(f.a.id);
+    assert.equal((await waitForSync(service, f.a.id)).status, 'done');
+    assert.equal(reads.at(-1)?.cursor, 'fresh-6');
+    assert.ok(service.list(f.a.id).every(row => Number(row.user.id) < 100 || Number(row.user.id) > 200));
+    assert.equal(f.repo.get('1', published.id)?.summary, '保留画像');
+    assert.equal(f.repo.find('1', optedOut)?.automationOptOut, true);
+    assert.equal(f.repo.isDeleted('1', deleted), true); assert.equal(f.repo.find('1', deleted), undefined);
+    assert.deepEqual(f.repo.get('2', other.id), other);
+    assert.deepEqual(f.calls, []);
+  } finally { await service.stop(); await f.service.stop(); f.db.close(); }
+});
+
+test('from-start sync refuses running batches without changing their scan or adding requests', async () => {
+  const f = fixture(); let release!: () => void, reads = 0;
+  const barrier = new Promise<void>(resolve => { release = resolve; });
+  const service = createSyncService(f, async () => { reads++; await barrier; return { users: [], nextCursor: null }; }, Date.now);
+  try {
+    service.syncNow(f.a.id);
+    await settle();
+    const saved = f.repo.readSetting('following_sync_v1:1');
+    assert.throws(() => service.syncNow(f.a.id, true), error => error instanceof ValidationError && /正在运行/.test(error.message));
+    assert.deepEqual(f.repo.readSetting('following_sync_v1:1'), saved);
+    assert.equal(service.syncNow(f.a.id).status, 'running'); assert.equal(reads, 1);
+    release(); assert.equal((await waitForSync(service, f.a.id)).status, 'done');
+  } finally { release(); await service.stop(); await f.service.stop(); f.db.close(); }
+});
+
+for (const refusal of ['throttle', 'quota', 'credential'] as const) test(`from-start ${refusal} rejection preserves the partial scan and staged pages`, async () => {
+  const f = fixture(); let reads = 0;
+  const now = Date.parse('2026-12-03T00:00:00Z');
+  const service = createSyncService(f, async () => ({ users: [syncUser(String(100 + ++reads))], nextCursor: `page-${reads + 1}` }), () => now);
+  const key = 'following_sync_v1:1';
+  try {
+    service.syncNow(f.a.id); assert.equal((await waitForSync(service, f.a.id)).status, 'partial');
+    const state = f.repo.readSetting<{ retryNotBefore: number; scan: { id: string } }>(key)!;
+    if (refusal === 'throttle') { state.retryNotBefore = now + 60_000; f.repo.writeSetting(key, state); }
+    if (refusal === 'quota') f.settings.configuration.requestLimits.save(f.a.id, { ...f.settings.configuration.requestLimits.limits(f.a.id), profile: 0 });
+    if (refusal === 'credential') f.settings.updateXCookieStatus(f.a.id, 'auth_token=a; ct0=a; twid=u%3D1', 'invalid', 'Mock invalid credential');
+    const saved = f.repo.readSetting(key);
+    const pages = f.db.prepare('SELECT key,value FROM settings WHERE key GLOB ? ORDER BY key').all(`following_sync_page_v1:${state.scan.id}:*`);
+    assert.throws(() => service.syncNow(f.a.id, true), refusal === 'throttle' ? /X 限流或账号读取额度/ : refusal === 'quota' ? /已禁止/ : /Cookie 或账号身份已变化/);
+    assert.deepEqual(f.repo.readSetting(key), saved);
+    assert.deepEqual(f.db.prepare('SELECT key,value FROM settings WHERE key GLOB ? ORDER BY key').all(`following_sync_page_v1:${state.scan.id}:*`), pages);
+    assert.equal(reads, 5); assert.equal(f.settings.configuration.requestLimits.view(f.a.id).used.profile, 0);
+  } finally { await service.stop(); await f.service.stop(); f.db.close(); }
+});
+
+test('from-start replacement rolls back old staged pages if saving the new scan fails', async () => {
+  const f = fixture(); let reads = 0;
+  const service = createSyncService(f, async () => ({ users: [syncUser(String(100 + ++reads))], nextCursor: `page-${reads + 1}` }), Date.now);
+  const key = 'following_sync_v1:1';
+  try {
+    service.syncNow(f.a.id); assert.equal((await waitForSync(service, f.a.id)).status, 'partial');
+    const before = f.repo.readSetting<{ scan: { id: string } }>(key)!;
+    const save = f.repo.writeSetting.bind(f.repo);
+    f.repo.writeSetting = (name, value) => { if (name === key) throw new Error('Mock persistence failure'); save(name, value); };
+    try { assert.throws(() => service.syncNow(f.a.id, true), /Mock persistence failure/); }
+    finally { f.repo.writeSetting = save; }
+    assert.deepEqual(f.repo.readSetting(key), before); assert.equal(f.repo.followingPageCount(before.scan.id), 5);
+    assert.equal(reads, 5);
+  } finally { await service.stop(); await f.service.stop(); f.db.close(); }
+});
+
+test('sync route validates fromStart and keeps bodyless or false requests in continuation mode', async () => {
+  const f = fixture(), app = Fastify(), calls: Array<{ accountId: string; fromStart: boolean }> = [];
+  const service = createSyncService(f, async () => ({ users: [], nextCursor: null }), Date.now);
+  service.syncNow = (accountId, fromStart = false) => { calls.push({ accountId, fromStart }); return service.syncStatus(accountId); };
+  app.setErrorHandler((error, _request, reply) => reply.code(error instanceof ValidationError ? 400 : 500)
+    .send({ message: error instanceof Error ? error.message : String(error) }));
+  registerFollowingRoutes(app, service);
+  const url = `/api/accounts/${f.a.id}/following/sync`;
+  try {
+    assert.equal((await app.inject({ method: 'POST', url })).statusCode, 200);
+    for (const payload of [{}, { fromStart: false }, { fromStart: true }])
+      assert.equal((await app.inject({ method: 'POST', url, payload })).statusCode, 200);
+    assert.deepEqual(calls, [false, false, false, true].map(fromStart => ({ accountId: f.a.id, fromStart })));
+    for (const value of [null, [], 'true', 1, { fromStart: 'true' }, { fromStart: 1 }, { fromStart: null }, { typo: true }]) {
+      const response = await app.inject({ method: 'POST', url, headers: { 'content-type': 'application/json' }, payload: JSON.stringify(value) });
+      assert.equal(response.statusCode, 400, JSON.stringify(value));
+      assert.match(response.json().message, /从头执行参数/);
+    }
+    assert.equal(calls.length, 4);
+  } finally { await app.close(); await service.stop(); await f.service.stop(); f.db.close(); }
 });

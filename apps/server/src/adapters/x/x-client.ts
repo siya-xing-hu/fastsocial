@@ -4,21 +4,16 @@ import { X_FEATURES, X_OPERATIONS, X_WEB_BEARER_TOKEN, X_WEB_USER_AGENT } from "
 import { parseXTimeline, parseXUserId, parseXAccount, parseXTimelinePage, parseXHomeTimeline, parseXFollowingPage } from "./x-parser.ts";
 import type { FollowingSyncPage, SocialPost, SocialAccount, TimelinePage } from "@fast-social/contracts";
 import { AccountRequestLimitError } from '../../configuration/request-limits.ts';
-import { withXRequestGuard, type XRequestQueue } from './request-queue.ts';
+import { withXRequestGuard, XRequestQueueClosedError, type XRequestQueue } from './request-queue.ts';
+import { XAuthenticationError, XAccountIdentityError, XRateLimitError, xAuthenticationErrorMessage,
+  xResponseErrors, xResponseErrorCodes, xRateLimitRetryAt } from './errors.ts';
 
 export type FetchLike = typeof fetch;
 export type RandomLike = () => number;
 
-const X_AUTH_ERROR_CODES = new Set([32, 89, 99, 215, 353]);
-
-class XAuthenticationError extends Error {}
-
-export class XRelationshipRateLimitError extends Error {
-  readonly status = 429;
-  readonly retryAt: number | null;
+export class XRelationshipRateLimitError extends XRateLimitError {
   constructor(retryAt: number | null) {
-    super('X 关注关系读取已限流，暂停本次同步');
-    this.retryAt = retryAt;
+    super(retryAt, 'X 关注关系读取已限流，暂停本次同步');
   }
 }
 
@@ -73,7 +68,7 @@ export class XClient {
 
   async fetchFollowingPage(accountId: string, actorId: string, cursor?: string): Promise<FollowingSyncPage> {
     const account = this.settings.configuration.accounts().find(item => item.id === accountId);
-    if (!account || account.actorId !== actorId || !/^\d+$/.test(actorId)) throw new Error('执行账号身份已变化，无法同步关注关系');
+    if (!account || account.actorId !== actorId || !/^\d+$/.test(actorId)) throw new XAccountIdentityError('执行账号身份已变化，无法同步关注关系');
     const referer = `https://x.com/${encodeURIComponent(account.username)}/following`;
     return this.withCookie(async (cookie, id) => {
       const payload = await this.graphql(cookie, X_OPERATIONS.following, {
@@ -101,7 +96,8 @@ export class XClient {
         this.settings.updateXCookieStatus(entry.id, storedCookie, 'valid');
         return result;
       } catch (error) {
-        if (error instanceof AccountRequestLimitError) throw error;
+        if (error instanceof AccountRequestLimitError || error instanceof XRateLimitError
+          || error instanceof XAccountIdentityError || error instanceof XRequestQueueClosedError) throw error;
         lastError = error;
         if (error instanceof XAuthenticationError) {
           this.settings.updateXCookieStatus(entry.id, storedCookie, 'invalid', error.message);
@@ -110,9 +106,9 @@ export class XClient {
       }
     }
     if (lastError instanceof XAuthenticationError) {
-      throw new Error(`X Cookie 认证失败：${lastError.message}`);
+      throw new XAuthenticationError(`X Cookie 认证失败：${lastError.message}`, { cause: lastError });
     }
-    throw lastError ?? new Error('没有可用的 X Cookie');
+    throw lastError ?? new XAccountIdentityError('没有可用的 X Cookie');
   }
 
   private async fetchWithCookie(user: string, cookie: string, accountId: string): Promise<SocialPost[]> {
@@ -138,17 +134,17 @@ export class XClient {
     const all = this.settings.getX().cookies;
     if (cookieId) {
       const selected = all.find((entry) => entry.id === cookieId);
-      if (!selected) throw new Error("指定的 X Cookie 不存在");
-      if (!selected.cookie?.trim()) throw new Error(`X Cookie「${selected.name}」尚未配置`);
+      if (!selected) throw new XAccountIdentityError("指定的 X Cookie 不存在");
+      if (!selected.cookie?.trim()) throw new XAuthenticationError(`X Cookie「${selected.name}」尚未配置`);
       return [selected];
     }
 
     const configured = all.filter((entry) => Boolean(entry.cookie?.trim()));
-    if (configured.length === 0) throw new Error("请先配置 X Cookie");
+    if (configured.length === 0) throw new XAuthenticationError("请先配置 X Cookie");
     const enabled = configured.filter((entry) => entry.enabled);
-    if (enabled.length === 0) throw new Error("没有已启用的 X Cookie");
+    if (enabled.length === 0) throw new XAccountIdentityError("没有已启用的 X Cookie");
     const usable = enabled.filter((entry) => entry.status !== "invalid");
-    if (usable.length === 0) throw new Error("所有已启用的 X Cookie 均已失效，请更新 Cookie");
+    if (usable.length === 0) throw new XAuthenticationError("所有已启用的 X Cookie 均已失效，请更新 Cookie");
 
     // Quotas are enforced at each request; a quota rejection never rotates to another Cookie.
     const shuffled = [...usable];
@@ -211,19 +207,21 @@ export class XClient {
           accept: "*/*",
         },
       });
-      if (relationship && response.status === 429) {
-        throw new XRelationshipRateLimitError(relationshipRetryAt(response.headers));
+      if (response.status === 429) {
+        const retryAt = xRateLimitRetryAt(response.headers);
+        throw relationship ? new XRelationshipRateLimitError(retryAt) : new XRateLimitError(retryAt);
       }
       if (response.status === 401) {
         throw new XAuthenticationError("X 接口拒绝了该 Cookie（401）");
       }
-      if (response.status === 403) {
-        const payload = await readResponseJson(response);
-        if (hasAuthenticationError(payload)) {
-          throw new XAuthenticationError(authenticationErrorMessage(payload));
-        }
-        throw new Error("X 接口请求失败（403）");
+      const payload = response.ok ? await response.json() : await readResponseJson(response);
+      const authenticationMessage = xAuthenticationErrorMessage(payload);
+      if (authenticationMessage) throw new XAuthenticationError(authenticationMessage);
+      if (xResponseErrorCodes(payload).includes(88)) {
+        const retryAt = xRateLimitRetryAt(response.headers);
+        throw relationship ? new XRelationshipRateLimitError(retryAt) : new XRateLimitError(retryAt);
       }
+      if (response.status === 403) throw new Error("X 接口请求失败（403）");
       if (!response.ok) {
         const hint = response.status === 404
           ? "；请核对当前 X 网页的请求标识和浏览器请求头"
@@ -231,14 +229,7 @@ export class XClient {
         const error = new Error(`X 网页请求 ${operation.name} 失败（${response.status}）${hint}`);
         throw relationship ? Object.assign(error, { status: response.status }) : error;
       }
-      const payload = await response.json();
-      if (hasAuthenticationError(payload)) {
-        throw new XAuthenticationError(authenticationErrorMessage(payload));
-      }
-      const errors = responseErrors(payload);
-      if (relationship && errors.some(error => Number(error.code ?? error.extensions?.code) === 88)) {
-        throw new XRelationshipRateLimitError(relationshipRetryAt(response.headers));
-      }
+      const errors = xResponseErrors(payload);
       if (errors.length) {
         throw new Error(errors[0]?.message || "X 接口返回错误");
       }
@@ -250,45 +241,10 @@ export class XClient {
   }
 }
 
-function relationshipRetryAt(headers: Headers): number | null {
-  const reset = headers.get('x-rate-limit-reset');
-  const retry = headers.get('retry-after');
-  const resetAt = reset && /^\d+$/.test(reset) ? Number(reset) * 1000 : 0;
-  const retryAt = retry ? /^\d+$/.test(retry) ? Date.now() + Number(retry) * 1000 : Date.parse(retry) : 0;
-  const candidates = [resetAt, retryAt].filter(value => Number.isFinite(value) && value > 0);
-  return candidates.length ? Math.max(...candidates) : null;
-}
-
 export function assertCurrentXCookie(settings: SettingsRepository, accountId: string, expectedCookie: string, expectedEnabled = true): void {
   const current = settings.getX().cookies.find(entry => entry.id === accountId);
   if (!current || current.enabled !== expectedEnabled || current.cookie?.trim() !== expectedCookie.trim())
-    throw new Error('排队期间账号 Cookie 已修改、禁用或删除，X 请求未发送');
-}
-
-interface XResponseError {
-  code?: number | string;
-  message?: string;
-  extensions?: { code?: number | string };
-}
-
-function responseErrors(payload: unknown): XResponseError[] {
-  if (!payload || typeof payload !== "object") return [];
-  const errors = (payload as { errors?: unknown }).errors;
-  return Array.isArray(errors) ? errors as XResponseError[] : [];
-}
-
-function hasAuthenticationError(payload: unknown): boolean {
-  return responseErrors(payload).some((error) => {
-    const value = error.code ?? error.extensions?.code;
-    return X_AUTH_ERROR_CODES.has(Number(value));
-  });
-}
-
-function authenticationErrorMessage(payload: unknown): string {
-  return responseErrors(payload).find((error) => {
-    const value = error.code ?? error.extensions?.code;
-    return X_AUTH_ERROR_CODES.has(Number(value));
-  })?.message || "X Cookie 已失效";
+    throw new XAccountIdentityError('排队期间账号 Cookie 已修改、禁用或删除，X 请求未发送');
 }
 
 async function readResponseJson(response: Response): Promise<unknown> {
